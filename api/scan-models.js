@@ -259,17 +259,51 @@ async function fetchPhoneSpecsBeebom(phone, log) {
     const propText = Object.values(props).join(' ');
     const restricted = [desc, propText, faqText.join(' ')].join(' \n ');
 
-    // Launch date lives only in prose: "launched on 9 December, 2026 ..."
-    const dm = restricted.match(/launched\s+(?:in\s+India\s+)?on\s+(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+),?\s+(\d{4})/i)
-            || body.match(/launched\s+(?:in\s+India\s+)?on\s+(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+),?\s+(\d{4})/i);
-    if (dm) {
-      const d = new Date(`${dm[2]} ${dm[1]}, ${dm[3]} 12:00:00 UTC`);
-      if (!isNaN(d.getTime())) phone.announced = d.toISOString().slice(0, 10); // ISO -> approve parses it
+    // Visible page text (tags stripped) -- the detail page has labelled fields:
+    //   "Launched on: 07 Sep 2026", "Launch Price: ₹28,999", and a Network section
+    //   listing "5G, GSM, LTE ...". These are far more reliable than prose.
+    const text = body.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ')
+                     .replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ');
+
+    // Launch date: labelled field first, prose second ("launched on 9 December, 2026")
+    const MONTHS = { jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,aug:7,sep:8,oct:9,nov:10,dec:11 };
+    const toIso = (d, mon, y) => {
+      const mi = MONTHS[String(mon).slice(0, 3).toLowerCase()];
+      if (mi === undefined) return null;
+      return new Date(Date.UTC(+y, mi, +d)).toISOString().slice(0, 10);
+    };
+    let dm = text.match(/Launched on\s*:?\s*(\d{1,2})\s+([A-Za-z]{3,9}),?\s+(\d{4})/i);
+    if (!dm) dm = (restricted + ' ' + text).match(/launched\s+(?:in\s+India\s+)?on\s+(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+),?\s+(\d{4})/i);
+    if (dm) { const iso = toIso(dm[1], dm[2], dm[3]); if (iso) phone.announced = iso; }
+
+    // Launch price (labelled) -- better than the list price, which is the CURRENT price
+    const lp = text.match(/Launch Price\s*:?\s*₹\s*([\d,]+)/i);
+    if (lp) { phone.launch_price = parseInr(lp[1]); }
+
+    // ── Price cross-check ────────────────────────────────────────────────────
+    // Compare the labelled Launch Price with every other rupee amount that Beebom
+    // itself states near the word price/priced/starts (timeline, FAQ, description).
+    // If they disagree (or Launch Price is missing) we flag it for the admin.
+    const mentioned = new Set();
+    const priceCtx = (restricted + ' ' + text).matchAll(/(?:priced?\s+(?:at|from)?|starts?\s+(?:at|from)|starting\s+(?:at|from)|launch(?:ed)?\s+(?:at|price)|costs?)[^₹.]{0,40}₹\s*([\d,]{4,8})/gi);
+    for (const m of priceCtx) { const v = parseInr(m[1]); if (v && v >= 3000 && v <= 300000) mentioned.add(v); }
+    if (phone.launch_price) {
+      const others = [...mentioned].filter(v => v !== phone.launch_price);
+      if (others.length && !mentioned.has(phone.launch_price)) {
+        phone.price_flag = `Launch Price ₹${phone.launch_price.toLocaleString('en-IN')} par page par ₹${others.slice(0,3).map(v => v.toLocaleString('en-IN')).join(' / ₹')} bhi likha hai`;
+      } else if (others.length) {
+        phone.price_flag = `Page par alag-alag prices hain: ₹${[...mentioned].slice(0,3).map(v => v.toLocaleString('en-IN')).join(' / ₹')} (offers ya variant?)`;
+      }
+    } else {
+      phone.price_flag = 'Launch Price field nahi mila — list ki current price use hui';
     }
 
-    // 5G heuristic: name/slug first, then restricted text. 4G slug wins.
+    // 5G: Network section is authoritative; name/slug are fallbacks. null = unknown.
+    const net = text.match(/Network[^|]{0,200}?(5G,\s*GSM|5G bands?|\b5G\b[^.]{0,40}(?:LTE|GSM))/i);
     if (/-4g$/.test(phone.slug || '')) phone.is5G = false;
-    else phone.is5G = /5g/i.test(phone.name) || /\b5G\b/.test(restricted);
+    else if (/5g/i.test(phone.name) || net) phone.is5G = true;
+    else if (/\b4G\b/.test(text.slice(0, 4000)) && !/5G/.test(text.slice(0, 4000))) phone.is5G = false;
+    else phone.is5G = undefined; // unknown -> admin decides, do not guess 4G
 
     phone.suggested_usps = detectNotableUSPs(restricted, phone.name);
     return phone;
@@ -654,16 +688,16 @@ async function runScan(supabase, log, options = {}) {
       gsmarena_url: p.url,
       thumb_url: p.thumb || null,
       announced: p.announced || null,
-      estimated_price: p.price || null,
-      price_segment: deriveSegment(p.price),
+      estimated_price: p.launch_price || p.price || null, // Beebom 'Launch Price' field if present
+      price_segment: deriveSegment(p.launch_price || p.price),
       processor: p.processor || null,
       ram_variants: p.ram_variants || null,
       battery_mah: p.battery_mah || null,
       os: p.os || null,
-      is_5g: p.is5G || p.name.includes('5G'),
+      is_5g: (p.is5G === undefined && !p.name.includes('5G')) ? null : !!(p.is5G || p.name.includes('5G')), // null = unknown
       status: 'pending',
       scanned_at: today,
-      notes: null,
+      notes: p.price_flag ? '⚠ price verify karo: ' + p.price_flag : null,
       suggested_usps: (p.suggested_usps && p.suggested_usps.length) ? p.suggested_usps : null,
     };
 
@@ -733,7 +767,7 @@ async function approveModel(supabase, pendingId, approvedUsps, overrides = {}) {
       p = {
         ...p,
         announced:       enriched.announced      || p.announced,
-        estimated_price: enriched.price          || p.estimated_price,
+        estimated_price: enriched.launch_price || enriched.price || p.estimated_price,
         processor:       enriched.processor      || p.processor,
         ram_variants:    enriched.ram_variants   || p.ram_variants,
         battery_mah:     enriched.battery_mah    || p.battery_mah,
@@ -754,6 +788,7 @@ async function approveModel(supabase, pendingId, approvedUsps, overrides = {}) {
         announced:       p.announced    || null,
         estimated_price: p.estimated_price || null,
         suggested_usps:  p.suggested_usps?.length ? p.suggested_usps : null,
+        ...(enriched.price_flag ? { notes: '⚠ price verify karo: ' + enriched.price_flag } : {}),
       }).eq('id', pendingId);
     } catch (fetchErr) {
       // Non-fatal — proceed with whatever data we have
@@ -954,7 +989,7 @@ module.exports = async (req, res) => {
       try {
         const enriched = await fetchPhoneSpecs({ name: p.model_name, url: p.gsmarena_url, thumb: p.thumb_url }, []);
         p.announced       = enriched.announced      || p.announced;
-        p.estimated_price = enriched.price          || p.estimated_price;
+        p.estimated_price = enriched.launch_price || enriched.price || p.estimated_price;
         p.processor       = enriched.processor      || p.processor;
         p.ram_variants    = enriched.ram_variants   || p.ram_variants;
         p.battery_mah     = enriched.battery_mah    || p.battery_mah;
@@ -967,6 +1002,7 @@ module.exports = async (req, res) => {
           battery_mah: p.battery_mah || null, os: p.os || null,
           announced: p.announced || null, estimated_price: p.estimated_price || null,
           suggested_usps: p.suggested_usps?.length ? p.suggested_usps : null,
+          ...(enriched.price_flag ? { notes: '⚠ price verify karo: ' + enriched.price_flag } : {}),
         }).eq('id', id);
       } catch (_) { /* non-fatal */ }
     }
