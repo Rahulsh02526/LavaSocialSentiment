@@ -234,6 +234,11 @@ async function fetchPhoneSpecsBeebom(phone, log) {
       } catch (_) { /* skip */ }
     }
 
+    // <meta name="description"> / og:description hold Beebom's one-line summary
+    // ("... price and availability date have yet to be announced"); tag-stripping drops them.
+    const metaDesc = [...body.matchAll(/<meta[^>]+(?:name|property)=["'](?:description|og:description|twitter:description)["'][^>]*>/gi)]
+      .map(m => (m[0].match(/content=["']([^"']*)["']/i) || [])[1] || '').map(decodeEntities).join(' ');
+
     const props = {};
     if (product) {
       for (const ap of product.additionalProperty || []) if (ap && ap.name) props[String(ap.name).toLowerCase()] = String(ap.value);
@@ -257,7 +262,7 @@ async function fetchPhoneSpecsBeebom(phone, log) {
     // full page body: nav menus there mention "gaming", "5G", etc. -> false positives.
     const desc = (product && product.description) || '';
     const propText = Object.values(props).join(' ');
-    const restricted = [desc, propText, faqText.join(' ')].join(' \n ');
+    const restricted = [desc, metaDesc, propText, faqText.join(' ')].join(' \n ');
 
     // Visible page text (tags stripped) -- the detail page has labelled fields:
     //   "Launched on: 07 Sep 2026", "Launch Price: ₹28,999", and a Network section
@@ -938,6 +943,21 @@ module.exports = async (req, res) => {
   // Reports where launch date + price live in the RAW html (list page and one phone page),
   // so the parser is written against real structure, not a guess.
   // GET /api/scan-models?action=debug-india  (admin only)
+  // GET /api/scan-models?action=debug-phone&slug=samsung-galaxy-f08
+  // Runs the Beebom detail parser on ONE phone and returns every field + flag, so we can
+  // see why a flag did/did not fire without doing a full scan.
+  if (action === 'debug-phone') {
+    try {
+      const slug = (req.query && req.query.slug) || '';
+      if (!slug) return res.status(400).json({ error: 'slug required' });
+      const phone = { name: slug, slug, url: `${BEEBOM_BASE}/mobile/${slug}` };
+      const out = await fetchPhoneSpecsBeebom(phone, []);
+      return res.status(200).json(out);
+    } catch (e) {
+      return res.status(500).json({ error: e.message });
+    }
+  }
+
   if (action === 'debug-india') {
     try {
       const BASE = 'https://gadgets.beebom.com';
