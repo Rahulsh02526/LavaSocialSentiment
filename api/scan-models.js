@@ -87,6 +87,198 @@ function detectBrand(name) {
   return null;
 }
 
+
+// ─── BEEBOM (India launch source) ────────────────────────────────────────────
+// Beebom Gadgets lists phones launched in INDIA, newest first, with INR prices.
+//   List page : https://gadgets.beebom.com/latest-mobile-phones?page=N
+//   Detail    : https://gadgets.beebom.com/mobile/<slug>
+// The list page embeds its data in an Astro "island" (<astro-island props="...">)
+// as HTML-escaped JSON using Astro's tuple encoding: [0, value] = plain value,
+// [1, array] = array. We decode that, so no browser/JS is needed.
+const BEEBOM_BASE = 'https://gadgets.beebom.com';
+const SCAN_PAGES  = 3;        // list pages scanned per run (newest ~20 phones each)
+const MIN_PRICE   = 5000;     // India price band we track (INR)
+const MAX_PRICE   = 50000;
+
+// Decode HTML entities found inside the astro-island props attribute
+function decodeEntities(s) {
+  return String(s)
+    .replace(/&quot;/g, '"').replace(/&#34;/g, '"')
+    .replace(/&#39;/g, "'").replace(/&apos;/g, "'")
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+// Recursively unwrap Astro tuples: [0,v] -> v ; [1,[...]] -> [...] ; {k:[0,v]} -> {k:v}
+function unwrapAstro(node) {
+  if (Array.isArray(node)) {
+    if (node.length === 2 && node[0] === 0) return unwrapAstro(node[1]);
+    if (node.length === 2 && node[0] === 1 && Array.isArray(node[1])) return node[1].map(unwrapAstro);
+    return node.map(unwrapAstro);
+  }
+  if (node && typeof node === 'object') {
+    const out = {};
+    for (const k of Object.keys(node)) out[k] = unwrapAstro(node[k]);
+    return out;
+  }
+  return node;
+}
+
+// "₹1,34,999" -> 134999 (Indian digit grouping handled by stripping non-digits)
+function parseInr(s) {
+  if (s == null) return null;
+  const n = parseInt(String(s).replace(/[^\d]/g, ''), 10);
+  return isNaN(n) ? null : n;
+}
+
+// Parse the phone list out of one Beebom list page HTML. Returns [] on failure.
+function parseBeebomList(html, log) {
+  const phones = [];
+  // Find the island carrying initialMobiles
+  const islands = html.match(/<astro-island[^>]*>/g) || [];
+  const tag = islands.find(t => t.includes('initialMobiles'));
+  if (tag) {
+    try {
+      const pm = tag.match(/\sprops="([^"]*)"/);
+      const props = unwrapAstro(JSON.parse(decodeEntities(pm[1])));
+      const items = Array.isArray(props.initialMobiles) ? props.initialMobiles : [];
+      for (const it of items) {
+        if (!it || !it.name || !it.slug) continue;
+        const specs = Array.isArray(it.keySpecs) ? it.keySpecs : [];
+        const specText = t => {
+          const s = specs.find(x => x && String(x.title).toLowerCase() === t);
+          return s && Array.isArray(s.values) ? s.values.join(' ') : '';
+        };
+        const all = specs.map(s => (s && Array.isArray(s.values) ? s.values.join(' ') : '')).join(' | ');
+        const bat = all.match(/(\d{4,5})\s*mAh/i);
+        phones.push({
+          name:  String(it.name).trim(),
+          slug:  it.slug,
+          url:   `${BEEBOM_BASE}/mobile/${it.slug}`,
+          thumb: (it.titleImage && it.titleImage.url) || null,
+          price: parseInr(it.price),
+          tag:   it.tag || null,
+          processor: specText('processor').slice(0, 80) || null,
+          battery_mah: bat ? parseInt(bat[1], 10) : null,
+          source: 'beebom',
+        });
+      }
+    } catch (e) {
+      log.push('Beebom island parse failed: ' + e.message);
+    }
+  }
+
+  // Fallback: JSON-LD ItemList (names + urls only)
+  if (!phones.length) {
+    const blocks = [...html.matchAll(/<script[^>]*application\/ld\+json[^>]*>([\s\S]*?)<\/script>/g)];
+    for (const b of blocks) {
+      try {
+        const j = JSON.parse(b[1]);
+        const list = j.itemListElement || (j['@graph'] || []).flatMap(g => g.itemListElement || []);
+        for (const li of list || []) {
+          const item = li.item || li;
+          const url = item.url || li.url;
+          const m = url && url.match(/\/mobile\/([^/?#]+)/);
+          if (m && item.name) {
+            phones.push({ name: String(item.name).trim(), slug: m[1], url: `${BEEBOM_BASE}/mobile/${m[1]}`,
+              thumb: Array.isArray(item.image) ? item.image[0] : (item.image || null), price: null, source: 'beebom' });
+          }
+        }
+      } catch (_) { /* ignore non-list ld+json */ }
+    }
+    if (phones.length) log.push('Beebom: used JSON-LD fallback (island not parsed)');
+  }
+  return phones;
+}
+
+// Scan the first SCAN_PAGES list pages. Returns array of phone objects.
+async function scrapeBeebomIndia(log) {
+  const all = [];
+  const seen = new Set();
+  for (let page = 1; page <= SCAN_PAGES; page++) {
+    const url = `${BEEBOM_BASE}/latest-mobile-phones${page > 1 ? '?page=' + page : ''}`;
+    try {
+      const { status, body } = await fetchUrl(url);
+      if (status !== 200) { log.push(`Beebom page ${page}: HTTP ${status}`); continue; }
+      const phones = parseBeebomList(body, log);
+      log.push(`Beebom page ${page}: ${phones.length} phones`);
+      for (const p of phones) if (!seen.has(p.slug)) { seen.add(p.slug); all.push(p); }
+    } catch (e) {
+      log.push(`Beebom page ${page} failed: ${e.message}`);
+    }
+  }
+  return all;
+}
+
+// Normalise a name for duplicate checks: lowercase, only letters/digits
+const normName = s => String(s || '').toLowerCase().replace(/[^a-z0-9+]/g, '');
+
+// Spec/date enrichment from a Beebom detail page.
+async function fetchPhoneSpecsBeebom(phone, log) {
+  try {
+    const { status, body } = await fetchUrl(phone.url);
+    if (status !== 200 || body.length < 5000) return phone;
+
+    // JSON-LD blocks
+    let product = null; const faqText = [];
+    for (const m of body.matchAll(/<script[^>]*application\/ld\+json[^>]*>([\s\S]*?)<\/script>/g)) {
+      try {
+        const j = JSON.parse(m[1]);
+        const nodes = Array.isArray(j) ? j : (j['@graph'] || [j]);
+        for (const n of nodes) {
+          if (n['@type'] === 'Product' && !product) product = n;
+          if (n['@type'] === 'FAQPage') {
+            for (const q of n.mainEntity || []) faqText.push(q.name || '', (q.acceptedAnswer && q.acceptedAnswer.text) || '');
+          }
+        }
+      } catch (_) { /* skip */ }
+    }
+
+    const props = {};
+    if (product) {
+      for (const ap of product.additionalProperty || []) if (ap && ap.name) props[String(ap.name).toLowerCase()] = String(ap.value);
+      if (product.offers && product.offers.price) {
+        const pr = parseInr(product.offers.price);
+        if (pr) phone.price = pr;
+      }
+    }
+    if (props['processor']) phone.processor = props['processor'].slice(0, 80);
+    const bat = (props['battery'] || '').match(/(\d{4,5})\s*mAh/i);
+    if (bat) phone.battery_mah = parseInt(bat[1], 10);
+    if (props['os']) phone.os = props['os'].slice(0, 40);
+    // "RAM/Storage" only gave RAM on the sample page (e.g. "4GB")
+    const ramKey = Object.keys(props).find(k => k.includes('ram'));
+    if (ramKey) {
+      const rams = [...new Set((props[ramKey].match(/\d+\s*GB/gi) || []).map(r => r.replace(/\s+/g, '') + ' RAM'))];
+      if (rams.length) phone.ram_variants = rams.join(', ');
+    }
+
+    // Restricted text used for 5G + USP detection. We deliberately do NOT use the
+    // full page body: nav menus there mention "gaming", "5G", etc. -> false positives.
+    const desc = (product && product.description) || '';
+    const propText = Object.values(props).join(' ');
+    const restricted = [desc, propText, faqText.join(' ')].join(' \n ');
+
+    // Launch date lives only in prose: "launched on 9 December, 2026 ..."
+    const dm = restricted.match(/launched\s+(?:in\s+India\s+)?on\s+(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+),?\s+(\d{4})/i)
+            || body.match(/launched\s+(?:in\s+India\s+)?on\s+(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]+),?\s+(\d{4})/i);
+    if (dm) {
+      const d = new Date(`${dm[2]} ${dm[1]}, ${dm[3]} 12:00:00 UTC`);
+      if (!isNaN(d.getTime())) phone.announced = d.toISOString().slice(0, 10); // ISO -> approve parses it
+    }
+
+    // 5G heuristic: name/slug first, then restricted text. 4G slug wins.
+    if (/-4g$/.test(phone.slug || '')) phone.is5G = false;
+    else phone.is5G = /5g/i.test(phone.name) || /\b5G\b/.test(restricted);
+
+    phone.suggested_usps = detectNotableUSPs(restricted, phone.name);
+    return phone;
+  } catch (e) {
+    log.push(`Beebom spec fetch failed for ${phone.name}: ${e.message}`);
+    return phone;
+  }
+}
+
 // Scrape GSMArena India launches page — returns array of { name, url, thumb, announced }
 async function scrapeGSMArenaIndia(log) {
   // GSMArena search.php3 returns a Phone Finder FORM (not results) for GET requests —
@@ -326,6 +518,11 @@ function detectNotableUSPs(body, phoneName = '') {
 
 // Quick spec extract from GSMArena phone page
 async function fetchPhoneSpecs(phone, log) {
+  // Beebom URLs use the new parser; anything else falls back to the GSMArena parser below.
+  if (phone.url && phone.url.includes('beebom.com')) {
+    if (!phone.slug) { const m = phone.url.match(/\/mobile\/([^/?#]+)/); if (m) phone.slug = m[1]; }
+    return fetchPhoneSpecsBeebom(phone, log);
+  }
   try {
     const { status, body } = await fetchUrl(phone.url);
     if (status !== 200 || body.length < 5000) return phone;
@@ -404,20 +601,33 @@ async function runScan(supabase, log, options = {}) {
 
   log.push(`Existing models: ${existingNames.size}, Pending: ${pendingNames.size}`);
 
-  // 3. Scrape GSMArena
-  const scraped = await scrapeGSMArenaIndia(log);
+  // 3. Scrape Beebom (India launches, newest first)
+  const scraped = await scrapeBeebomIndia(log);
   log.push(`Scraped: ${scraped.length} phones total`);
 
-  // 4. Filter to tracked brands, ₹5K–₹50K, 5G, not already in DB or pending
+  // Normalised name sets for duplicate checks
+  const existNorm = new Set([...existingNames].map(normName));
+  const pendNorm  = new Set([...pendingNames].map(normName));
+  const stripG    = s => s.replace(/5g$/, '');   // "p4r5g" -> "p4r"
+  const existLoose = new Set([...existNorm].map(stripG));
+  const pendLoose  = new Set([...pendNorm].map(stripG));
+
+  // 4. Filter: tracked brand, price band (if known), not already in DB / pending
   const candidates = scraped.filter(p => {
-    const brand = detectBrand(p.name);
-    if (!brand) return false;
-    const lname = p.name.toLowerCase().trim();
-    if (existingNames.has(lname) || pendingNames.has(lname)) return false;
+    if (!detectBrand(p.name)) return false;
+    if (p.price && (p.price < MIN_PRICE || p.price > MAX_PRICE)) return false;
+    const n = normName(p.name);
+    if (existNorm.has(n) || pendNorm.has(n)) return false;
+    // Loose match ignores a trailing "5G" -- but never for explicit 4G siblings,
+    // so "Lava Bold N4 Pro" (4G) is not hidden by "Lava Bold N4 Pro 5G" in DB.
+    if (!/-4g$/.test(p.slug || '')) {
+      const l = stripG(n);
+      if (existLoose.has(l) || pendLoose.has(l)) return false;
+    }
     return true;
   });
 
-  log.push(`New candidates (tracked brands, not in DB): ${candidates.length}`);
+  log.push(`New candidates (tracked brands, in price band, not in DB): ${candidates.length}`);
 
   // 5. Fetch specs for top N candidates
   const toEnrich = candidates.slice(0, maxNewSpecs);
@@ -479,6 +689,10 @@ async function runScan(supabase, log, options = {}) {
       brand,
       gsmarena_url: p.url,
       thumb_url: p.thumb || null,
+      estimated_price: p.price || null,          // from Beebom list
+      price_segment: deriveSegment(p.price),
+      processor: p.processor || null,            // from Beebom list keySpecs
+      battery_mah: p.battery_mah || null,
       is_5g: p.name.includes('5G'),
       status: 'pending',
       scanned_at: today,
@@ -506,7 +720,8 @@ async function approveModel(supabase, pendingId, approvedUsps, overrides = {}) {
 
   // 1b. If specs are missing (scan stored the phone without enrichment),
   //     fetch them now from GSMArena — one HTTP call at approve time is fine.
-  const needsEnrich = !p.processor && !p.battery_mah && !p.announced && p.gsmarena_url;
+  // List data already fills processor/battery, so key off the launch date (only detail pages have it)
+  const needsEnrich = !p.announced && p.gsmarena_url;
   if (needsEnrich) {
     try {
       const enriched = await fetchPhoneSpecs({
@@ -735,7 +950,7 @@ module.exports = async (req, res) => {
 
     let p = { ...data };
     // If specs missing, fetch live from GSMArena now
-    if (!p.processor && !p.battery_mah && !p.announced && p.gsmarena_url) {
+    if (!p.announced && p.gsmarena_url) {  // gsmarena_url column now holds the Beebom URL
       try {
         const enriched = await fetchPhoneSpecs({ name: p.model_name, url: p.gsmarena_url, thumb: p.thumb_url }, []);
         p.announced       = enriched.announced      || p.announced;
