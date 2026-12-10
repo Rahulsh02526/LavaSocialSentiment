@@ -497,28 +497,72 @@ async function runScan(supabase, log, options = {}) {
 
 // ─── Approve: add model from pending_models to actual models table ────────────
 
-async function approveModel(supabase, pendingId, approvedUsps) {
+async function approveModel(supabase, pendingId, approvedUsps, overrides = {}) {
   // 1. Get pending model
   const { data, error } = await supabase.from('pending_models').select('*').eq('id', pendingId).single();
   if (error || !data) throw new Error('Pending model not found');
 
-  const p = data;
+  let p = data;
+
+  // 1b. If specs are missing (scan stored the phone without enrichment),
+  //     fetch them now from GSMArena — one HTTP call at approve time is fine.
+  const needsEnrich = !p.processor && !p.battery_mah && !p.announced && p.gsmarena_url;
+  if (needsEnrich) {
+    try {
+      const enriched = await fetchPhoneSpecs({
+        name: p.model_name,
+        url:  p.gsmarena_url,
+        thumb: p.thumb_url,
+      }, []);
+      // Merge fetched data back — only fill missing fields
+      p = {
+        ...p,
+        announced:       enriched.announced      || p.announced,
+        estimated_price: enriched.price          || p.estimated_price,
+        processor:       enriched.processor      || p.processor,
+        ram_variants:    enriched.ram_variants   || p.ram_variants,
+        battery_mah:     enriched.battery_mah    || p.battery_mah,
+        os:              enriched.os             || p.os,
+        is_5g:           enriched.is5G           ?? p.is_5g,
+        // Merge suggested USPs — combine scan-detected + approve-time detected
+        suggested_usps: [
+          ...(p.suggested_usps || []),
+          ...(enriched.suggested_usps || []),
+        ].filter((v, i, a) => a.indexOf(v) === i), // deduplicate
+      };
+      // Also update the pending_models row with the enriched data for audit trail
+      await supabase.from('pending_models').update({
+        processor:       p.processor    || null,
+        ram_variants:    p.ram_variants || null,
+        battery_mah:     p.battery_mah  || null,
+        os:              p.os           || null,
+        announced:       p.announced    || null,
+        estimated_price: p.estimated_price || null,
+        suggested_usps:  p.suggested_usps?.length ? p.suggested_usps : null,
+      }).eq('id', pendingId);
+    } catch (fetchErr) {
+      // Non-fatal — proceed with whatever data we have
+    }
+  }
 
   // 2. Get max model_id
   const { data: maxData } = await supabase.from('models').select('model_id').order('model_id', { ascending: false }).limit(1);
   const nextId = ((maxData?.[0]?.model_id) || 0) + 1;
 
-  // 3. Derive launch date — use announced or today
-  const launchDate = p.announced
-    ? (() => {
-        // Handle formats like "2026, January" or "January 2026" or "2026-01-15"
-        const d = new Date(p.announced);
-        if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10);
-        return new Date().toISOString().slice(0, 10);
-      })()
-    : new Date().toISOString().slice(0, 10);
+  // 3. Derive launch date — admin override > announced field > today
+  const launchDate = overrides.launch_date
+    ? overrides.launch_date  // admin typed a date in modal
+    : p.announced
+      ? (() => {
+          const d = new Date(p.announced);
+          if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10);
+          return new Date().toISOString().slice(0, 10);
+        })()
+      : new Date().toISOString().slice(0, 10);
 
-  const price = p.estimated_price || 0;
+  // Admin override > pending row price > 0
+  const price = overrides.launch_price || p.estimated_price || 0;
+  const currentPrice = overrides.current_price || price || null;
   const deriveSegment = (pr) => {
     if (pr < 10000) return 'budget';
     if (pr < 15000) return 'entry_mid';
@@ -540,8 +584,8 @@ async function approveModel(supabase, pendingId, approvedUsps) {
     model: p.model_name,
     brand: p.brand,
     launch_date: launchDate,
-    launch_price_inr: price || null,
-    current_price_inr: price || null,
+    launch_price_inr:  price        || null,
+    current_price_inr: currentPrice || null,
     amazon_available: 'No',
     flipkart_available: 'No',
     price_segment: p.price_segment || (price ? deriveSegment(price) : null),
@@ -620,6 +664,30 @@ module.exports = async (req, res) => {
     }
   }
 
+  // Debug action for the India launch-list source (Beebom).
+  // Fetches page 1 from the Vercel server and reports what the RAW html looks like,
+  // so we can write a parser against the real structure (not a guess).
+  // GET /api/scan-models?action=debug-india  (admin only)
+  if (action === 'debug-india') {
+    try {
+      const { status, body } = await fetchUrl('https://gadgets.beebom.com/latest-mobile-phones');
+      // Every link that points to an individual phone page, e.g. /mobile/vivo-x500-pro
+      const links = [...new Set([...body.matchAll(/href="((?:https?:\/\/gadgets\.beebom\.com)?\/mobile\/[^"#?]+)"/g)].map(m => m[1]))];
+      const firstIdx = body.indexOf('/mobile/');
+      return res.status(200).json({
+        http_status: status,
+        body_length: body.length,
+        phone_links_found: links.length,
+        first_links: links.slice(0, 15),
+        has_launch_text: /Launched:\s*\d{2}\s\w{3}\s\d{4}/.test(body),
+        // ~4000 chars of raw HTML around the first phone card
+        html_sample: firstIdx > -1 ? body.substring(Math.max(0, firstIdx - 1500), firstIdx + 2500) : body.substring(0, 3000),
+      });
+    } catch (e) {
+      return res.status(500).json({ error: e.message });
+    }
+  }
+
   if (action === 'scan') {
     const log = [];
     try {
@@ -637,12 +705,49 @@ module.exports = async (req, res) => {
     }
   }
 
+  // Prefetch action — fetch live specs for a pending model WITHOUT approving it.
+  // Used by admin UI to show a confirmation modal with editable fields before final approve.
+  // POST /api/scan-models?action=prefetch  body: { id }
+  if (action === 'prefetch') {
+    const { id } = req.body || {};
+    if (!id) return res.status(400).json({ error: 'id required' });
+    const { data, error } = await supabase.from('pending_models').select('*').eq('id', id).single();
+    if (error || !data) return res.status(404).json({ error: 'Not found' });
+
+    let p = { ...data };
+    // If specs missing, fetch live from GSMArena now
+    if (!p.processor && !p.battery_mah && !p.announced && p.gsmarena_url) {
+      try {
+        const enriched = await fetchPhoneSpecs({ name: p.model_name, url: p.gsmarena_url, thumb: p.thumb_url }, []);
+        p.announced       = enriched.announced      || p.announced;
+        p.estimated_price = enriched.price          || p.estimated_price;
+        p.processor       = enriched.processor      || p.processor;
+        p.ram_variants    = enriched.ram_variants   || p.ram_variants;
+        p.battery_mah     = enriched.battery_mah    || p.battery_mah;
+        p.os              = enriched.os             || p.os;
+        p.is_5g           = enriched.is5G           ?? p.is_5g;
+        p.suggested_usps  = [...new Set([...(p.suggested_usps||[]), ...(enriched.suggested_usps||[])])];
+        // Save enriched data back to pending row
+        await supabase.from('pending_models').update({
+          processor: p.processor || null, ram_variants: p.ram_variants || null,
+          battery_mah: p.battery_mah || null, os: p.os || null,
+          announced: p.announced || null, estimated_price: p.estimated_price || null,
+          suggested_usps: p.suggested_usps?.length ? p.suggested_usps : null,
+        }).eq('id', id);
+      } catch (_) { /* non-fatal */ }
+    }
+    return res.status(200).json({ ok: true, model: p });
+  }
+
   if (action === 'approve') {
-    const { id, approved_usps } = req.body || {};
+    const { id, approved_usps, launch_date, launch_price, current_price } = req.body || {};
     if (!id) return res.status(400).json({ error: 'id required' });
     try {
       // approved_usps: optional string[] of USPs admin confirmed/curated before approving
-      const result = await approveModel(supabase, id, approved_usps || null);
+      // launch_date, launch_price, current_price: admin-overridden values from modal
+      const result = await approveModel(supabase, id, approved_usps || null, {
+        launch_date, launch_price, current_price,
+      });
       return res.status(200).json({ ok: true, message: `✓ Added "${result.model}" as model #${result.model_id}`, ...result });
     } catch (e) {
       return res.status(500).json({ ok: false, error: e.message });
