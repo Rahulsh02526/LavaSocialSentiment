@@ -298,6 +298,17 @@ async function fetchPhoneSpecsBeebom(phone, log) {
       phone.price_flag = 'Launch Price field nahi mila — list ki current price use hui';
     }
 
+    // ── Unconfirmed-launch check ─────────────────────────────────────────────
+    // Beebom keeps a page (and shows a "Launch Price") even for phones whose price /
+    // date are only leaked or not announced yet. Look at the summary text near the
+    // top of the page + description/FAQ (NOT the whole body: menus add noise).
+    const topText = restricted + ' ' + text.slice(0, 2500);
+    const unconfirmed = topText.match(/(?:price|pricing|availability|sale date|launch date)[^.]{0,80}(?:yet to be (?:announced|confirmed|revealed)|not (?:yet )?(?:been )?(?:announced|revealed|confirmed))|coming soon|teased to launch|not released in india|market status\s*:?\s*upcoming|(?:is an? )?upcoming (?:smartphone|phone)|based on (?:credible )?leaks/i);
+    if (unconfirmed) {
+      const msg = `Launch price/date official nahi lagti ("${unconfirmed[0].trim().slice(0, 60)}") — leak ya listing ho sakti hai`;
+      phone.price_flag = phone.price_flag ? msg + ' | ' + phone.price_flag : msg;
+    }
+
     // 5G: Network section is authoritative; name/slug are fallbacks. null = unknown.
     const net = text.match(/Network[^|]{0,200}?(5G,\s*GSM|5G bands?|\b5G\b[^.]{0,40}(?:LTE|GSM))/i);
     if (/-4g$/.test(phone.slug || '')) phone.is5G = false;
