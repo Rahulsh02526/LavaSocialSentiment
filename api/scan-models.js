@@ -620,7 +620,8 @@ function deriveSegment(price) {
 // ─── Main scan logic ─────────────────────────────────────────────────────────
 
 async function runScan(supabase, log, options = {}) {
-  const { maxNewSpecs = 5 } = options; // limit spec-fetch calls to stay under 60s
+  // Detail pages are fetched in PARALLEL batches (see below), so ~30 fit well inside 60s.
+  const { maxNewSpecs = 30 } = options;
 
   // 1. Get existing model names from DB (to diff)
   const { data: existing, error: exErr } = await supabase.from('models').select('model');
@@ -666,14 +667,22 @@ async function runScan(supabase, log, options = {}) {
   // 5. Fetch specs for top N candidates
   const toEnrich = candidates.slice(0, maxNewSpecs);
   const enriched = [];
-  for (const c of toEnrich) {
-    const enrichedPhone = await fetchPhoneSpecs(c, log);
-    // Filter: price ₹5K–₹50K if we got a price
-    if (enrichedPhone.price && (enrichedPhone.price < 5000 || enrichedPhone.price > 50000)) {
-      log.push(`Skipped ${c.name}: price ₹${enrichedPhone.price} out of range`);
-      continue;
+  const leftover = [];                   // phones skipped by the time guard
+  const BATCH = 6;                       // 6 detail pages at a time
+  const t0 = Date.now();
+  for (let i = 0; i < toEnrich.length; i += BATCH) {
+    // Safety: stop enriching if we are close to the 60s serverless limit;
+    // leftovers are still queued below (approve-time prefetch fills the rest).
+    if (Date.now() - t0 > 35000) { log.push('Time guard: remaining phones queued without detail fetch'); 
+      leftover.push(...toEnrich.slice(i)); break; }
+    const batch = toEnrich.slice(i, i + BATCH);
+    const results = await Promise.all(batch.map(c => fetchPhoneSpecs(c, log)));
+    for (const ep of results) {
+      // Filter: price band, using Launch Price when we have it
+      const pr = ep.launch_price || ep.price;
+      if (pr && (pr < MIN_PRICE || pr > MAX_PRICE)) { log.push(`Skipped ${ep.name}: price ₹${pr} out of range`); continue; }
+      enriched.push(ep);
     }
-    enriched.push(enrichedPhone);
   }
 
   // 6. Insert into pending_models
@@ -715,7 +724,7 @@ async function runScan(supabase, log, options = {}) {
   }
 
   // Also queue non-enriched candidates (without specs) if any remain
-  const remaining = candidates.slice(maxNewSpecs);
+  const remaining = [...leftover, ...candidates.slice(maxNewSpecs)];
   for (const p of remaining) {
     const brand = detectBrand(p.name) || 'unknown';
     const { error: insErr } = await supabase.from('pending_models').upsert({
