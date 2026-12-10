@@ -665,23 +665,42 @@ module.exports = async (req, res) => {
   }
 
   // Debug action for the India launch-list source (Beebom).
-  // Fetches page 1 from the Vercel server and reports what the RAW html looks like,
-  // so we can write a parser against the real structure (not a guess).
+  // Reports where launch date + price live in the RAW html (list page and one phone page),
+  // so the parser is written against real structure, not a guess.
   // GET /api/scan-models?action=debug-india  (admin only)
   if (action === 'debug-india') {
     try {
-      const { status, body } = await fetchUrl('https://gadgets.beebom.com/latest-mobile-phones');
-      // Every link that points to an individual phone page, e.g. /mobile/vivo-x500-pro
-      const links = [...new Set([...body.matchAll(/href="((?:https?:\/\/gadgets\.beebom\.com)?\/mobile\/[^"#?]+)"/g)].map(m => m[1]))];
-      const firstIdx = body.indexOf('/mobile/');
+      const BASE = 'https://gadgets.beebom.com';
+      const { status, body } = await fetchUrl(BASE + '/latest-mobile-phones');
+
+      // Where does the first phone's name appear besides the JSON-LD block?
+      const firstName = 'Lava Bold N4 Pro';
+      const idxs = []; let from = 0;
+      while (idxs.length < 6) { const i = body.indexOf(firstName, from); if (i < 0) break; idxs.push(i); from = i + 1; }
+
+      // Any key/label that smells like launch date or price (sample)
+      const hints = (txt) => [...new Set([...txt.matchAll(/(?:launch[a-z_ ]{0,20}|release[a-z_ ]{0,15}|price[a-z_ ]{0,15})["':= >]{1,6}[^<>"{}]{0,40}/gi)].map(m => m[0]))].slice(0, 12);
+
+      // One phone detail page: what structured data does it carry?
+      const detail = await fetchUrl(BASE + '/mobile/lava-bold-n4-5g');
+      const ld = [...detail.body.matchAll(/<script[^>]*application\/ld\+json[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1].slice(0, 1800));
+
       return res.status(200).json({
-        http_status: status,
-        body_length: body.length,
-        phone_links_found: links.length,
-        first_links: links.slice(0, 15),
-        has_launch_text: /Launched:\s*\d{2}\s\w{3}\s\d{4}/.test(body),
-        // ~4000 chars of raw HTML around the first phone card
-        html_sample: firstIdx > -1 ? body.substring(Math.max(0, firstIdx - 1500), firstIdx + 2500) : body.substring(0, 3000),
+        list: {
+          http_status: status,
+          body_length: body.length,
+          name_occurrences: idxs.length,
+          // 700 chars around the 2nd/3rd place the first phone appears (the visible card)
+          card_sample_1: idxs[1] != null ? body.substring(Math.max(0, idxs[1] - 300), idxs[1] + 900) : null,
+          card_sample_2: idxs[2] != null ? body.substring(Math.max(0, idxs[2] - 300), idxs[2] + 900) : null,
+          launch_price_hints: hints(body),
+        },
+        detail_page: {
+          http_status: detail.status,
+          body_length: detail.body.length,
+          ld_json_blocks: ld,
+          launch_price_hints: hints(detail.body),
+        },
       });
     } catch (e) {
       return res.status(500).json({ error: e.message });
