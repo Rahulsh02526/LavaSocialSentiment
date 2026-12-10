@@ -1,0 +1,89 @@
+# .github/workflows/daily-prices.yml
+# ============================================================
+# Daily price refresh (Amazon + Flipkart)
+# ------------------------------------------------------------
+# The Vercel endpoint /api/prices?action=scrape updates 5 models per
+# call (60s serverless limit) and reports how many are still pending.
+# This workflow calls it in a loop until pending = 0, so it scales
+# automatically as the model list grows (no per-model code changes).
+#
+# SETUP (one-time): repo -> Settings -> Secrets and variables -> Actions:
+#    ADMIN_PASSWORD  -> same value as ADMIN_PASSWORD in Vercel
+#    (same secret the Daily YouTube Fetch workflow uses)
+#
+# Manual run: Actions tab -> Daily Price Refresh -> Run workflow
+# ============================================================
+
+name: Daily Price Refresh
+
+on:
+  schedule:
+    - cron: '30 1 * * *'     # 07:00 AM IST
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force re-fetch even if already updated today (true/false)'
+        required: false
+        default: 'false'
+
+jobs:
+  prices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    env:
+      SIP_URL: https://lava-social-sentiment.vercel.app
+      ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+      FORCE: ${{ github.event.inputs.force || 'false' }}
+
+    steps:
+      - name: Loop /api/prices?action=scrape until nothing is pending
+        run: |
+          set -u
+
+          # 1) Admin login -> signed token (valid 8h)
+          TOKEN=$(curl -sS -X POST "$SIP_URL/api/auth-admin" \
+            -H 'Content-Type: application/json' \
+            -d "$(jq -n --arg p "$ADMIN_PASSWORD" '{password:$p}')" | jq -r '.token // empty')
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Admin login failed - check the ADMIN_PASSWORD secret"
+            exit 1
+          fi
+
+          # 2) Each call handles one batch of models and returns how many are still pending.
+          #    force=true is only sent on the FIRST call; later calls rely on the
+          #    "already updated today" marker so the loop makes progress and ends.
+          MAX_CALLS=200
+          ERRORS_IN_A_ROW=0
+          TOTAL_OK=0; TOTAL_FAIL=0
+          for i in $(seq 1 $MAX_CALLS); do
+            URL="$SIP_URL/api/prices?action=scrape"
+            if [ "$i" = "1" ] && [ "$FORCE" = "true" ]; then URL="$URL&force=true"; fi
+
+            RESP=$(curl -sS -m 150 -w '\n%{http_code}' -H "x-auth-token: $TOKEN" "$URL" || true)
+            CODE=$(echo "$RESP" | tail -n1)
+            BODY=$(echo "$RESP" | sed '$d')
+            MSG=$(echo "$BODY" | jq -r '.message // .error // "no message"' 2>/dev/null || echo "unparseable")
+            echo "[$i] HTTP $CODE - $MSG"
+
+            if [ "$CODE" != "200" ]; then
+              ERRORS_IN_A_ROW=$((ERRORS_IN_A_ROW+1))
+              if [ "$ERRORS_IN_A_ROW" -ge 5 ]; then
+                echo "::error::5 failures in a row, stopping"
+                exit 1
+              fi
+              sleep 5
+              continue
+            fi
+            ERRORS_IN_A_ROW=0
+
+            TOTAL_OK=$((TOTAL_OK + $(echo "$BODY" | jq -r '.updated // 0')))
+            TOTAL_FAIL=$((TOTAL_FAIL + $(echo "$BODY" | jq -r '.failed // 0')))
+
+            # Done when nothing is pending any more
+            PENDING=$(echo "$BODY" | jq -r '.pending // 0')
+            if [ "$PENDING" = "0" ]; then break; fi
+            sleep 2
+          done
+
+          echo "Finished after $i call(s): $TOTAL_OK models updated, $TOTAL_FAIL had no price found"
