@@ -1,0 +1,79 @@
+# .github/workflows/daily-youtube.yml
+# ============================================================
+# Daily YouTube fetch (videos + comments)
+# ------------------------------------------------------------
+# WHY THIS EXISTS: the Vercel endpoint /api/videos?action=cron
+# processes ONE model per call (60s serverless limit). A single
+# daily Vercel cron therefore refreshed only 1 model/day.
+# This workflow calls that same endpoint in a loop until every
+# model is up to date, so it scales automatically as models grow.
+#
+# SETUP (one-time): GitHub repo -> Settings -> Secrets and variables
+# -> Actions -> New repository secret:
+#    ADMIN_PASSWORD  -> same value as ADMIN_PASSWORD in Vercel
+#
+# Manual run: Actions tab -> Daily YouTube Fetch -> Run workflow
+# ============================================================
+
+name: Daily YouTube Fetch
+
+on:
+  schedule:
+    - cron: '0 4 * * *'     # 09:30 AM IST
+  workflow_dispatch:
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      SIP_URL: https://lava-social-sentiment.vercel.app
+      ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+
+    steps:
+      - name: Loop /api/videos?action=cron until all models are done
+        run: |
+          set -u
+
+          # 1) Log in to get a signed admin token (valid 8h, plenty for this job)
+          TOKEN=$(curl -sS -X POST "$SIP_URL/api/auth-admin" \
+            -H 'Content-Type: application/json' \
+            -d "$(jq -n --arg p "$ADMIN_PASSWORD" '{password:$p}')" | jq -r '.token // empty')
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Admin login failed - check the ADMIN_PASSWORD secret"
+            exit 1
+          fi
+
+          # 2) Call the cron endpoint repeatedly. Each call handles one model.
+          MAX_CALLS=500          # safety cap (far above the number of models)
+          ERRORS_IN_A_ROW=0
+          DONE=0
+          for i in $(seq 1 $MAX_CALLS); do
+            RESP=$(curl -sS -m 90 -w '\n%{http_code}' \
+              -H "x-auth-token: $TOKEN" "$SIP_URL/api/videos?action=cron" || true)
+            CODE=$(echo "$RESP" | tail -n1)
+            BODY=$(echo "$RESP" | sed '$d')
+            MSG=$(echo "$BODY" | jq -r '.message // .error // "no message"' 2>/dev/null || echo "unparseable")
+            echo "[$i] HTTP $CODE - $MSG"
+
+            if [ "$CODE" != "200" ]; then
+              ERRORS_IN_A_ROW=$((ERRORS_IN_A_ROW+1))
+              if [ "$ERRORS_IN_A_ROW" -ge 5 ]; then
+                echo "::error::5 failures in a row, stopping"
+                exit 1
+              fi
+              sleep 5
+              continue
+            fi
+            ERRORS_IN_A_ROW=0
+
+            # Stop conditions: everything fresh, or YouTube quota used up for today
+            case "$MSG" in
+              *"All models up to date"*) DONE=1; break ;;
+              *"quota reached"*)         DONE=1; break ;;
+            esac
+            sleep 1
+          done
+
+          echo "Finished after $i call(s). done=$DONE"
