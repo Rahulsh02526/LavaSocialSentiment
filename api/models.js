@@ -6,6 +6,14 @@
 const { getSupabaseClient } = require('../lib/supabase');
 const { requireAdmin } = require('../lib/auth');
 
+// ── Tracking windows (measured from each model's launch date) ─────────────────
+// Sentiment: comments up to launch + SENTIMENT_WINDOW_MONTHS count in aggregate scores.
+// Price    : price tracking continues until launch + PRICE_WINDOW_MONTHS.
+// Change the numbers HERE only; existing models keep their stored dates, so also run
+// sql/update_tracking_windows.sql once if you change them for models already in the DB.
+const SENTIMENT_WINDOW_MONTHS = 18;
+const PRICE_WINDOW_MONTHS     = 24;
+
 function deriveSegment(price) {
   if (price < 10000) return 'budget';
   if (price < 15000) return 'entry_mid';
@@ -32,14 +40,18 @@ async function insertModel(supabase, row, modelId) {
     amazon_available:   row.amazon_available   || 'No',
     flipkart_available: row.flipkart_available || 'No',
     price_segment: row.price_segment || deriveSegment(price),
-    sentiment_frozen_at: addMonths(row.launch_date, 6),
-    price_frozen_at:     addMonths(row.launch_date, 12),
+    sentiment_frozen_at: addMonths(row.launch_date, SENTIMENT_WINDOW_MONTHS),
+    price_frozen_at:     addMonths(row.launch_date, PRICE_WINDOW_MONTHS),
     rank_original: `#${modelId}`,
   });
   if (modelErr) throw new Error(`Model insert failed: ${modelErr.message}`);
 
-  if (row.processor || row.display || row.battery_mah) {
+  if (row.processor || row.display || row.battery_mah || row.key_usps?.length) {
     const parseArr = (v) => v ? String(v).split(',').map(s => s.trim()).filter(Boolean) : [];
+    // key_usps can arrive as array (from form) or comma-separated string (from Excel bulk upload)
+    const keyUspsArr = Array.isArray(row.key_usps)
+      ? row.key_usps.filter(Boolean)
+      : parseArr(row.key_usps);
     await supabase.from('specs').insert({
       model_id: modelId,
       processor:        row.processor        || null,
@@ -53,6 +65,7 @@ async function insertModel(supabase, row, modelId) {
       os:               row.os               || null,
       connectivity:     row.connectivity     || null,
       weight_g:         row.weight_g         ? parseInt(row.weight_g)         : null,
+      key_usps:         keyUspsArr.length    ? keyUspsArr : null,  // text[] — unique differentiators
       source_confidence: 'manual',
     });
   }
