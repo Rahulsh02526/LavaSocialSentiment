@@ -19,7 +19,11 @@ name: Daily YouTube Fetch
 
 on:
   schedule:
-    - cron: '0 4 * * *'     # 09:30 AM IST
+    # Odd minutes + 3 attempts: GitHub delays/drops scheduled runs at :00/:30.
+    # Safe to repeat: when every model is up to date the run ends in seconds.
+    - cron: '41 3 * * *'     # ~09:11 AM IST  (main attempt)
+    - cron: '13 6 * * *'     # ~11:43 AM IST  (retry 1)
+    - cron: '37 9 * * *'     # ~03:07 PM IST  (retry 2)
   workflow_dispatch:
 
 jobs:
