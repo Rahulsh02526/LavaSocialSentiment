@@ -26,6 +26,12 @@ on:
     - cron: '37 9 * * *'     # ~03:07 PM IST  (retry 2)
   workflow_dispatch:
 
+# Several triggers exist (cron backups + Vercel dispatch). If two start together, the second
+# WAITS for the first instead of scraping the same models in parallel; it then finishes in seconds.
+concurrency:
+  group: daily-youtube
+  cancel-in-progress: false
+
 jobs:
   fetch:
     runs-on: ubuntu-latest
