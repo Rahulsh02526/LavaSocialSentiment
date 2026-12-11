@@ -18,7 +18,13 @@ name: Daily Price Refresh
 
 on:
   schedule:
-    - cron: '30 1 * * *'     # 07:00 AM IST
+    # GitHub often delays or drops scheduled runs at busy minutes (:00 / :30), so we use
+    # odd minutes and 3 attempts. Safe to repeat: the endpoint skips models already
+    # updated today, so extra runs finish in seconds ("All done for today").
+    - cron: '17 1 * * *'     # ~06:47 AM IST  (main attempt)
+    - cron: '47 3 * * *'     # ~09:17 AM IST  (retry 1)
+    - cron: '47 4 * * *'     # 10:17 AM IST   (retry 2)
+    - cron: '23 6 * * *'     # ~11:53 AM IST  (retry 3)
   workflow_dispatch:
     inputs:
       force:
