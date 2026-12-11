@@ -4,6 +4,7 @@
 // POST /api/prices?action=ratings    — bulk ratings from Excel
 // GET  /api/prices?action=scrape     — auto-fetch prices from Amazon/Flipkart (batch of 5)
 // GET  /api/prices?action=scrape&force=true — re-fetch even if already done today
+// GET  /api/prices?action=dispatch-gh — (Vercel cron) start the daily GitHub Actions workflows
 
 const { getSupabaseClient } = require('../lib/supabase');
 const { requireAdmin } = require('../lib/auth');
@@ -134,11 +135,62 @@ async function fetchPriceFromUrl(url, source) {
 module.exports = async (req, res) => {
   // scrape action supports GET (cron) and POST (manual); everything else is POST-only
   const action = req.query.action || 'update';
-  if (action === 'scrape') {
+  if (action === 'scrape' || action === 'dispatch-gh') {
     if (req.method !== 'GET' && req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
   } else {
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
   }
+  // ---- Vercel cron -> GitHub Actions trigger --------------------------------------
+  // WHY: GitHub's own `schedule:` trigger is unreliable (late / skipped runs). Vercel's cron is
+  // dependable, so Vercel calls this endpoint once a day and we ask GitHub to start the two
+  // daily workflows through the API (workflow_dispatch -- never skipped like schedule).
+  // Safe to repeat: both workflows finish in seconds when everything is already done today.
+  //
+  // Auth: Vercel cron sends `Authorization: Bearer <CRON_SECRET>`; an admin token also works
+  //       (handy for testing: GET /api/prices?action=dispatch-gh with x-auth-token).
+  // Needs env vars: GITHUB_DISPATCH_TOKEN (fine-grained PAT, Actions: read & write),
+  //       CRON_SECRET. Optional: GITHUB_REPO (default Rahulsh02526/LavaSocialSentiment), GITHUB_REF (default main).
+  if (action === 'dispatch-gh') {
+    const cronSecret = process.env.CRON_SECRET;
+    const isCron = !!cronSecret && req.headers.authorization === `Bearer ${cronSecret}`;
+    if (!isCron && !requireAdmin(req, res)) return;   // requireAdmin already replied on failure
+
+    const token = process.env.GITHUB_DISPATCH_TOKEN;
+    if (!token) return res.status(500).json({ error: 'GITHUB_DISPATCH_TOKEN is not set in Vercel env vars.' });
+    const repo = process.env.GITHUB_REPO || 'Rahulsh02526/LavaSocialSentiment';
+    const ref  = process.env.GITHUB_REF  || 'main';
+
+    // workflow file -> inputs (only send inputs a workflow actually declares, else GitHub returns 422)
+    const targets = [
+      { file: 'daily-prices.yml',  inputs: { force: 'false' } },
+      { file: 'daily-youtube.yml', inputs: undefined },
+    ];
+
+    const results = [];
+    for (const t of targets) {
+      try {
+        const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${t.file}/dispatches`, {
+          method: 'POST',
+          headers: {
+            'Authorization': `Bearer ${token}`,
+            'Accept': 'application/vnd.github+json',
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'lava-sip-cron',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(t.inputs ? { ref, inputs: t.inputs } : { ref }),
+        });
+        // GitHub answers 204 No Content when the run was queued
+        results.push({ workflow: t.file, ok: r.status === 204, status: r.status,
+                       detail: r.status === 204 ? 'queued' : (await r.text()).slice(0, 300) });
+      } catch (e) {
+        results.push({ workflow: t.file, ok: false, status: 0, detail: e.message });
+      }
+    }
+    const allOk = results.every(x => x.ok);
+    return res.status(allOk ? 200 : 502).json({ success: allOk, results });
+  }
+
   if (!requireAdmin(req, res)) return;
 
   const supabase = getSupabaseClient();
