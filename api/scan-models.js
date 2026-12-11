@@ -71,6 +71,14 @@ function fetchUrl(url, extraHeaders = {}, _redirects = 0) {
   });
 }
 
+// ── Tracking windows (measured from each model's launch date) ─────────────────
+// Sentiment: comments up to launch + SENTIMENT_WINDOW_MONTHS count in aggregate scores.
+// Price    : price tracking continues until launch + PRICE_WINDOW_MONTHS.
+// Change the numbers HERE only; existing models keep their stored dates, so also run
+// sql/update_tracking_windows.sql once if you change them for models already in the DB.
+const SENTIMENT_WINDOW_MONTHS = 18;
+const PRICE_WINDOW_MONTHS     = 24;
+
 // Known brands we track (lowercase)
 const TRACKED_BRANDS = [
   'lava', 'samsung', 'realme', 'redmi', 'xiaomi', 'poco', 'iqoo', 'vivo',
@@ -286,18 +294,25 @@ async function fetchPhoneSpecsBeebom(phone, log) {
     if (lp) { phone.launch_price = parseInr(lp[1]); }
 
     // ── Price cross-check ────────────────────────────────────────────────────
-    // Compare the labelled Launch Price with every other rupee amount that Beebom
-    // itself states near the word price/priced/starts (timeline, FAQ, description).
-    // If they disagree (or Launch Price is missing) we flag it for the admin.
-    const mentioned = new Set();
-    const priceCtx = (restricted + ' ' + text).matchAll(/(?:priced?\s+(?:at|from)?|starts?\s+(?:at|from)|starting\s+(?:at|from)|launch(?:ed)?\s+(?:at|price)|costs?)[^₹.]{0,40}₹\s*([\d,]{4,8})/gi);
-    for (const m of priceCtx) { const v = parseInr(m[1]); if (v && v >= 3000 && v <= 300000) mentioned.add(v); }
+    // Beebom pages carry a price HISTORY (expected price, launch price, later drops,
+    // offers). Counting every rupee amount flagged ~half of all phones for nothing.
+    // So we only trust amounts that sit in a "launched/introduced/debuted at ₹X" sentence
+    // and ignore sentences about expectations, leaks, drops, offers or sales.
+    const launchMentions = new Set();
+    const sentences = (restricted + ' . ' + text).split(/(?<=[.!?])\s+/);
+    for (const sent of sentences) {
+      if (sent.length > 400) continue;                                  // skip menu/blob text
+      if (!/launch(?:ed|es)?|introduc(?:ed|es)|debut(?:ed|s)?|unveil(?:ed|s)?|official(?:ly)? (?:arrives?|priced)/i.test(sent)) continue;
+      if (/expect|tipped|leak|rumou?r|drop|cut|hike|increase|reduc|now|sale|offer|effective|discount|bank|coupon|emi|since/i.test(sent)) continue;
+      for (const m of sent.matchAll(/₹\s*([\d,]{4,8})/g)) {
+        const v = parseInr(m[1]);
+        if (v && v >= 3000 && v <= 300000) launchMentions.add(v);
+      }
+    }
     if (phone.launch_price) {
-      const others = [...mentioned].filter(v => v !== phone.launch_price);
-      if (others.length && !mentioned.has(phone.launch_price)) {
-        phone.price_flag = `Launch Price ₹${phone.launch_price.toLocaleString('en-IN')} par page par ₹${others.slice(0,3).map(v => v.toLocaleString('en-IN')).join(' / ₹')} bhi likha hai`;
-      } else if (others.length) {
-        phone.price_flag = `Page par alag-alag prices hain: ₹${[...mentioned].slice(0,3).map(v => v.toLocaleString('en-IN')).join(' / ₹')} (offers ya variant?)`;
+      const others = [...launchMentions].filter(v => v !== phone.launch_price);
+      if (others.length && !launchMentions.has(phone.launch_price)) {
+        phone.price_flag = `Beebom "Launch Price" ₹${phone.launch_price.toLocaleString('en-IN')} hai, par page launch ke baare mein ₹${others.slice(0,3).map(v => v.toLocaleString('en-IN')).join(' / ₹')} likhta hai`;
       }
     } else {
       phone.price_flag = 'Launch Price field nahi mila — list ki current price use hui';
@@ -864,8 +879,8 @@ async function approveModel(supabase, pendingId, approvedUsps, overrides = {}) {
     amazon_available: 'No',
     flipkart_available: 'No',
     price_segment: p.price_segment || (price ? deriveSegment(price) : null),
-    sentiment_frozen_at: addMonths(launchDate, 6),
-    price_frozen_at: addMonths(launchDate, 12),
+    sentiment_frozen_at: addMonths(launchDate, SENTIMENT_WINDOW_MONTHS),
+    price_frozen_at: addMonths(launchDate, PRICE_WINDOW_MONTHS),
     rank_original: `#${nextId}`,
   });
   if (modelErr) throw new Error('Model insert failed: ' + modelErr.message);
