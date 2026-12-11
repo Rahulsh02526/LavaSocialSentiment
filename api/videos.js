@@ -10,7 +10,18 @@ const { getSupabaseClient } = require('../lib/supabase');
 const { requireAdmin, verifyToken } = require('../lib/auth');
 
 const REGION = 'IN';
-const MAX_REVIEWER_VIDEOS = 10;
+// Reviewer videos kept per model. 50 (was 10) so regional / local creators show up too,
+// not just the biggest channels. search.list costs 100 units whatever maxResults is (<=50),
+// so this does NOT raise the search cost -- only comment fetching (1 unit per video).
+const MAX_REVIEWER_VIDEOS = 50;
+
+// Minimum views a reviewer video needs to be kept (filters out near-zero-view uploads).
+// Change this single number to tune it: 5000 = lenient (more regional creators), 10000 = stricter.
+const MIN_REVIEWER_VIEWS = 5000;
+
+// Reviewer search is repeated for every model with an OPEN sentiment window every N days,
+// so newly published videos (e.g. 1-year-usage reviews) get picked up.
+const RESEARCH_EVERY_DAYS = 30;
 
 // Geography signals used by BOTH manual search and cron fetch
 // Hard reject non-India geography only — NOT language signals
@@ -182,7 +193,7 @@ async function handleCronFetch(req, res) {
     if (unitsToday >= 9000) return res.status(200).json({ message: 'Unit quota reached for today.', unitsToday });
 
     // ── Load models, progress, marketing assets ──
-    const { data: models } = await supabase.from('models').select('model_id, model, brand, launch_date').order('model_id');
+    const { data: models } = await supabase.from('models').select('model_id, model, brand, launch_date, sentiment_frozen_at').order('model_id');
     const { data: progressRows } = await supabase.from('fetch_progress').select('*');
     const progress = {};
     (progressRows || []).forEach(p => { progress[p.model_id] = p; });
@@ -207,6 +218,19 @@ async function handleCronFetch(req, res) {
       missing.forEach(m => {
         progress[m.model_id] = { model_id: m.model_id, status: 'pending', official_search_done: false, reviewer_search_done: false };
       });
+    }
+
+    // ── Monthly re-search: if a model's last reviewer search is older than RESEARCH_EVERY_DAYS and its
+    //    sentiment window is still open, treat the reviewer search as "not done" so it runs again.
+    //    (In memory only; the DB flag is set back to true after the search finishes.)
+    //    Existing videos/comments are never removed -- the search only ADDS new videos.
+    const nowMs = Date.now();
+    for (const m of models) {
+      const pr = progress[m.model_id];
+      if (!pr || !pr.reviewer_search_done || !pr.reviewer_searched_at) continue;
+      const windowOpen = !m.sentiment_frozen_at || new Date(m.sentiment_frozen_at).getTime() >= nowMs;
+      const ageDays = (nowMs - new Date(pr.reviewer_searched_at).getTime()) / 86400000;
+      if (windowOpen && ageDays >= RESEARCH_EVERY_DAYS) pr.reviewer_search_done = false;
     }
 
     const log = [];
@@ -312,7 +336,10 @@ async function handleCronFetch(req, res) {
       // ── Reviewer videos search ──
       if (!p.reviewer_search_done && searchCallsToday < 90) {
         const query = encodeURIComponent(`"${model.model}" review`);
-        const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&q=${query}&type=video&maxResults=20&regionCode=${REGION}&relevanceLanguage=en&order=relevance&publishedAfter=${publishedAfter}&key=${ytKey}`;
+        // maxResults=50 (API max). relevanceLanguage=en is intentionally NOT sent here: it pushed
+    // English-language big channels to the top and hid Hindi / regional-language reviewers.
+    // regionCode=IN + the non-India filter below still keep results India-relevant.
+    const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&q=${query}&type=video&maxResults=50&regionCode=${REGION}&order=relevance&publishedAfter=${publishedAfter}&key=${ytKey}`;
         const r = await fetch(url);
         const data = await r.json();
         searchCallsToday++; unitsToday += 100;
@@ -320,7 +347,25 @@ async function handleCronFetch(req, res) {
 
         if (!data.error && data.items?.length) {
           const filtered = filterAndRankVideos(data.items);
-          const top10 = filtered.slice(0, MAX_REVIEWER_VIDEOS);
+
+          // Minimum-views filter: search results carry no view counts, so ask videos.list for
+          // statistics (1 unit per call of up to 50 ids). Videos below MIN_REVIEWER_VIEWS are dropped.
+          let viewFiltered = filtered;
+          try {
+            const ids = filtered.map(i => i.id.videoId).join(',');
+            const sr = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=statistics&id=${ids}&key=${ytKey}`);
+            const sd = await sr.json();
+            if (!sd.error) {
+              unitsToday += 1;
+              await supabase.from('quota_log').insert({ log_date: today, units_used: 1, call_type: 'videos.list', model_id: model.model_id });
+              const views = {};
+              (sd.items || []).forEach(d => { views[d.id] = parseInt(d.statistics?.viewCount || '0'); });
+              viewFiltered = filtered.filter(i => (views[i.id.videoId] || 0) >= MIN_REVIEWER_VIEWS);
+              log.push(`Reviewer: "${model.model}" — ${filtered.length - viewFiltered.length} videos dropped (<${MIN_REVIEWER_VIEWS} views)`);
+            }
+          } catch (e) { /* if the stats call fails, keep the unfiltered list rather than lose videos */ }
+
+          const top10 = viewFiltered.slice(0, MAX_REVIEWER_VIDEOS);   // (name kept; now up to 50)
           if (top10.length) {
             const rows = top10.map(item => ({
               model_id: model.model_id, video_id: item.id.videoId, video_type: 'reviewer',
@@ -337,7 +382,7 @@ async function handleCronFetch(req, res) {
           log.push(`Reviewer: "${model.model}" — no results`);
         }
         await supabase.from('fetch_progress').upsert(
-          { model_id: model.model_id, reviewer_search_done: true, status: 'searched', updated_at: new Date().toISOString() },
+          { model_id: model.model_id, reviewer_search_done: true, reviewer_searched_at: new Date().toISOString(), status: 'searched', updated_at: new Date().toISOString() },
           { onConflict: 'model_id' }
         );
         p.reviewer_search_done = true;
@@ -348,37 +393,55 @@ async function handleCronFetch(req, res) {
         const { data: videos } = await supabase.from('model_videos').select('*').eq('model_id', model.model_id);
         if (videos?.length) {
           let newTotal = 0;
-          for (const video of videos) {
+          // With up to ~51 videos per model, fetching comments one-by-one could pass Vercel's 60s limit.
+          // So we call YouTube for 5 videos AT A TIME (parallel), then write to the DB one by one.
+          const CONCURRENCY = 5;
+          for (let i = 0; i < videos.length; i += CONCURRENCY) {
             if (unitsToday >= 9000) break;
-            const cr = await fetch(`https://www.googleapis.com/youtube/v3/commentThreads?part=snippet&videoId=${video.video_id}&maxResults=100&order=time&textFormat=plainText&key=${ytKey}`);
-            const cd = await cr.json();
-            unitsToday += 1;
-            await supabase.from('quota_log').insert({ log_date: today, units_used: 1, call_type: 'commentThreads.list', model_id: model.model_id });
-            if (cd.error) continue;
+            const chunk = videos.slice(i, i + CONCURRENCY);
 
-            const newestSeen = video.newest_comment_seen ? new Date(video.newest_comment_seen) : null;
-            let newestInBatch = newestSeen;
-            const rows = [];
-            for (const item of (cd.items || [])) {
-              const publishedAt = item.snippet.topLevelComment.snippet.publishedAt;
-              const commentTime = new Date(publishedAt);
-              if (newestSeen && commentTime <= newestSeen) continue;
-              if (!newestInBatch || commentTime > newestInBatch) newestInBatch = commentTime;
-              const text = item.snippet.topLevelComment.snippet.textDisplay;
-              rows.push({
-                id: `YouTube_${model.model_id}_${hashText(text)}`,
-                model_id: model.model_id, source: 'YouTube',
-                comment_text: text, comment_date: publishedAt.slice(0, 10),
-              });
+            const responses = await Promise.all(chunk.map(async (video) => {
+              try {
+                const cr = await fetch(`https://www.googleapis.com/youtube/v3/commentThreads?part=snippet&videoId=${video.video_id}&maxResults=100&order=time&textFormat=plainText&key=${ytKey}`);
+                return { video, cd: await cr.json() };
+              } catch (e) {
+                return { video, cd: { error: { message: e.message } } };
+              }
+            }));
+
+            // One quota_log row per chunk (1 unit per call) instead of one DB insert per video
+            unitsToday += chunk.length;
+            await supabase.from('quota_log').insert(
+              chunk.map(() => ({ log_date: today, units_used: 1, call_type: 'commentThreads.list', model_id: model.model_id }))
+            );
+
+            for (const { video, cd } of responses) {
+              if (cd.error) continue;
+
+              const newestSeen = video.newest_comment_seen ? new Date(video.newest_comment_seen) : null;
+              let newestInBatch = newestSeen;
+              const rows = [];
+              for (const item of (cd.items || [])) {
+                const publishedAt = item.snippet.topLevelComment.snippet.publishedAt;
+                const commentTime = new Date(publishedAt);
+                if (newestSeen && commentTime <= newestSeen) continue;
+                if (!newestInBatch || commentTime > newestInBatch) newestInBatch = commentTime;
+                const text = item.snippet.topLevelComment.snippet.textDisplay;
+                rows.push({
+                  id: `YouTube_${model.model_id}_${hashText(text)}`,
+                  model_id: model.model_id, source: 'YouTube',
+                  comment_text: text, comment_date: publishedAt.slice(0, 10),
+                });
+              }
+              if (rows.length) {
+                await supabase.from('comments').upsert(rows, { onConflict: 'id', ignoreDuplicates: true });
+                newTotal += rows.length;
+              }
+              await supabase.from('model_videos').update({
+                last_fetched_at: new Date().toISOString(),
+                newest_comment_seen: newestInBatch ? newestInBatch.toISOString() : video.newest_comment_seen,
+              }).eq('id', video.id);
             }
-            if (rows.length) {
-              await supabase.from('comments').upsert(rows, { onConflict: 'id', ignoreDuplicates: true });
-              newTotal += rows.length;
-            }
-            await supabase.from('model_videos').update({
-              last_fetched_at: new Date().toISOString(),
-              newest_comment_seen: newestInBatch ? newestInBatch.toISOString() : video.newest_comment_seen,
-            }).eq('id', video.id);
           }
           await supabase.from('fetch_progress').upsert({
             model_id: model.model_id, status: 'fetched',
