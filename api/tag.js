@@ -1,15 +1,30 @@
 // api/tag.js
 // POST /api/tag
-// Body: { comments: [{ id, comment_text }, ...] }   (max ~25 per call, matching the artifact version's batching)
-// Calls Claude server-side (key never touches the browser), writes results to
-// the `tags` table, and returns the tags so the frontend can update its UI immediately.
+// Body: { comments: [{ id }, ...], model?: 'haiku' | 'sonnet' }
+// The browser no longer has the comment texts (too heavy), so the server loads text + rating from the DB by id.
+// (If a comment_text is sent anyway it is used as is.)
+// (max 30 comments per call; frontend sends 25)
+//
+// Changes vs old version:
+//  1. Model is selectable ('haiku' default, 'sonnet' optional) - whitelist only.
+//  2. Very short e-com reviews (<= 2 words) WITH a star rating are tagged locally
+//     from the rating (no Claude call = zero cost).
+//  3. JSON parsing is more forgiving (extracts the [...] array even if the model adds text).
 
 const { getSupabaseClient } = require('../lib/supabase');
 const { requireAdmin } = require('../lib/auth');
 
+// Allowed models. Frontend sends the short key, never a raw model id.
+const MODELS = {
+  haiku:  'claude-haiku-4-5',
+  sonnet: 'claude-sonnet-4-6',
+};
+const DEFAULT_MODEL = 'haiku';
+
 const TAGGING_SYSTEM_PROMPT = `You are analyzing smartphone reviews for LAVA International's Social Intelligence Platform.
 
 Given comments about a smartphone model, analyze each comment across 4 layers.
+Comments may be in English, Hindi, Hinglish (Hindi in Roman script) or regional languages (Tamil, Telugu, etc.) - understand them all.
 
 LAYER 1 — Overall sentiment: positive | negative | neutral | mixed
 
@@ -17,7 +32,7 @@ LAYER 2 — Parameter mentions (use only these):
 battery, camera_back, camera_front, display, performance, processor, storage, memory, looks, heating, sound, software, value, charging, wifi, nfc, overall
 A comment can mention multiple parameters, each with its own sentiment (positive/negative/mixed).
 
-LAYER 3 — Narrative: Extract the core phrase that captures WHAT the person is saying (3-6 words max). Examples: "battery drain after update", "camera king in segment", "heating issue during gaming", "best value for money". If no specific narrative, use null.
+LAYER 3 — Narrative: Extract the core phrase that captures WHAT the person is saying (3-6 words max, in English). Examples: "battery drain after update", "camera king in segment", "heating issue during gaming", "best value for money". If no specific narrative, use null.
 
 LAYER 4 — Strategic theme (assign ONE if clearly present, else null):
 gaming_identity | value_seeking | camera_aspiration | social_signaling | trust_deficit | performance_seeker | design_conscious | reliability_concern
@@ -27,6 +42,32 @@ Respond ONLY with a JSON array, one object per input comment, in the same order 
 
 If a comment has no clear parameter, use [{"parameter": "overall", "sentiment": "..."}].
 No preamble, no markdown fences, no explanation. Just the JSON array.`;
+
+// ---- Local (free) tag for very short reviews that carry a star rating ----
+// e.g. "Good" 5 stars, "Nice phone" 4 stars, "Waste" 1 star.
+function shortcutTag(c) {
+  const text = String(c.comment_text || '').trim();
+  const rating = Number(c.rating);
+  if (!text || !rating || rating < 1 || rating > 5) return null;
+  if (text.split(/\s+/).length > 2) return null;   // only 1-2 word reviews
+  const sentiment = rating >= 4 ? 'positive' : rating <= 2 ? 'negative' : 'neutral';
+  return {
+    sentiment,
+    mentions: [{ parameter: 'overall', sentiment }],
+    narrative: null,
+    strategic_theme: null,
+  };
+}
+
+// Pull the JSON array out of the model's reply, even if it added extra text/fences.
+function parseJsonArray(text) {
+  let t = String(text || '').trim()
+    .replace(/^```json\s*/i, '').replace(/^```\s*/, '').replace(/```\s*$/, '');
+  try { return JSON.parse(t); } catch (_) { /* fall through */ }
+  const a = t.indexOf('['), b = t.lastIndexOf(']');
+  if (a >= 0 && b > a) return JSON.parse(t.slice(a, b + 1));
+  throw new Error('Model reply was not valid JSON');
+}
 
 module.exports = async (req, res) => {
   if (req.method !== 'POST') {
@@ -39,7 +80,7 @@ module.exports = async (req, res) => {
     return res.status(500).json({ error: 'Server is missing ANTHROPIC_API_KEY. Add it in Vercel project settings.' });
   }
 
-  const { comments } = req.body || {};
+  const { comments, model } = req.body || {};
   if (!Array.isArray(comments) || comments.length === 0) {
     return res.status(400).json({ error: 'Body must include a non-empty "comments" array.' });
   }
@@ -47,41 +88,69 @@ module.exports = async (req, res) => {
     return res.status(400).json({ error: 'Max 30 comments per call — batch on the client side.' });
   }
 
-  try {
-    const userContent = comments.map((c, i) => `[${i}] ${c.comment_text}`).join('\n\n');
+  const modelKey = MODELS[model] ? model : DEFAULT_MODEL;
+  const modelId = MODELS[modelKey];
 
-    const claudeRes = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': apiKey,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model: 'claude-sonnet-4-6',
-        max_tokens: 4000,
-        system: TAGGING_SYSTEM_PROMPT,
-        messages: [{ role: 'user', content: `Tag these ${comments.length} comments:\n\n${userContent}` }],
-      }),
+  try {
+    // 0) Load text + star rating for comments the browser sent without text
+    const supabase = getSupabaseClient();
+    const needLoad = comments.filter(c => !c.comment_text).map(c => c.id);
+    if (needLoad.length) {
+      const { data: found, error: loadErr } = await supabase.from('comments').select('id, comment_text, rating').in('id', needLoad);
+      if (loadErr) throw new Error(`Could not load comments: ${loadErr.message}`);
+      const byId = {};
+      (found || []).forEach(r => { byId[r.id] = r; });
+      comments.forEach(c => {
+        if (c.comment_text) return;
+        const r = byId[c.id];
+        if (!r || !r.comment_text) throw new Error(`Comment ${c.id} not found in database`);
+        c.comment_text = r.comment_text;
+        c.rating = r.rating;
+      });
+    }
+
+    // 1) Split: shortcut-able vs needs Claude. Keep original positions.
+    const parsedTags = new Array(comments.length).fill(null);
+    const needClaude = [];            // indexes into `comments`
+    comments.forEach((c, i) => {
+      const t = shortcutTag(c);
+      if (t) parsedTags[i] = t; else needClaude.push(i);
     });
 
-    const claudeData = await claudeRes.json();
-    if (!claudeRes.ok) {
-      throw new Error(claudeData?.error?.message || `Claude API returned ${claudeRes.status}`);
+    // 2) Call Claude only for the rest
+    if (needClaude.length > 0) {
+      const userContent = needClaude.map((idx, n) => `[${n}] ${comments[idx].comment_text}`).join('\n\n');
+
+      const claudeRes = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model: modelId,
+          max_tokens: 4000,
+          system: TAGGING_SYSTEM_PROMPT,
+          messages: [{ role: 'user', content: `Tag these ${needClaude.length} comments:\n\n${userContent}` }],
+        }),
+      });
+
+      const claudeData = await claudeRes.json();
+      if (!claudeRes.ok) {
+        throw new Error(claudeData?.error?.message || `Claude API returned ${claudeRes.status}`);
+      }
+      const textBlock = (claudeData.content || []).find(b => b.type === 'text');
+      if (!textBlock) throw new Error('No text content in Claude response');
+
+      const arr = parseJsonArray(textBlock.text);
+      if (!Array.isArray(arr) || arr.length !== needClaude.length) {
+        throw new Error(`Expected ${needClaude.length} tags, got ${Array.isArray(arr) ? arr.length : 'non-array'}`);
+      }
+      needClaude.forEach((idx, n) => { parsedTags[idx] = arr[n]; });
     }
 
-    const textBlock = (claudeData.content || []).find(b => b.type === 'text');
-    if (!textBlock) throw new Error('No text content in Claude response');
-
-    let cleaned = textBlock.text.trim()
-      .replace(/^```json\s*/i, '').replace(/^```\s*/, '').replace(/```\s*$/, '');
-    const parsedTags = JSON.parse(cleaned);
-
-    if (!Array.isArray(parsedTags) || parsedTags.length !== comments.length) {
-      throw new Error(`Expected ${comments.length} tags, got ${Array.isArray(parsedTags) ? parsedTags.length : 'non-array'}`);
-    }
-
-    const supabase = getSupabaseClient();
+    // 3) Save everything to Supabase
     const rows = comments.map((c, i) => ({
       comment_id: c.id,
       sentiment: parsedTags[i].sentiment,
@@ -89,11 +158,16 @@ module.exports = async (req, res) => {
       narrative: parsedTags[i].narrative,
       strategic_theme: parsedTags[i].strategic_theme,
     }));
-
     const { error: upsertError } = await supabase.from('tags').upsert(rows, { onConflict: 'comment_id' });
     if (upsertError) throw new Error(`Failed to save tags: ${upsertError.message}`);
 
-    res.status(200).json({ tags: parsedTags, comment_ids: comments.map(c => c.id) });
+    res.status(200).json({
+      tags: parsedTags,
+      comment_ids: comments.map(c => c.id),
+      texts: comments.map(c => c.comment_text),     // so the browser can show "Recently Tagged" text
+      model: modelId,
+      shortcut_count: comments.length - needClaude.length,
+    });
   } catch (e) {
     console.error('POST /api/tag failed:', e);
     res.status(500).json({ error: e.message });
