@@ -83,6 +83,8 @@ function renderModelDeepDiveBody() {
       <div class="kpi"><div class="kpi-label">Comments</div><div class="kpi-value">${comments.length}</div><div class="kpi-sub">E-com: ${taggedEcom.length} tagged · YT: ${taggedYT.length} tagged</div></div>
     </div>
 
+    <div id="ratingBox"></div>
+
     ${spec || phone.image_url ? `
     <div class="panel">
       <div style="display:flex; gap:24px; align-items:flex-start;">
@@ -269,6 +271,72 @@ function renderModelDeepDiveBody() {
   `;
   renderMarketingAssetsBox(phone.model_id);
   loadModelTexts(phone.model_id);          // comment texts are NOT in the main data load any more; fetch this model's now
+  loadEcomRatings().then(() => renderRatingBox(phone.model_id));   // Amazon / Flipkart rating summary
+}
+
+// ============================================================
+// E-COM RATINGS (Amazon + Flipkart): average stars, how many people rated, star-wise split
+// Data comes from the `ecom_ratings` table (filled by the review collector), latest row per model + source.
+// ============================================================
+
+// Loads all rating rows once per session (a few hundred small rows) and keeps them in STATE.ecomRatings.
+async function loadEcomRatings() {
+  if (STATE.ecomRatings) return;
+  try {
+    const r = await apiGet('/api/comments?action=ecom-ratings');
+    STATE.ecomRatings = r.ratings || [];
+  } catch (e) {
+    console.warn('Could not load e-com ratings:', e.message);
+    STATE.ecomRatings = [];                      // show "not captured yet" instead of breaking the page
+  }
+}
+
+// HTML for ONE source (Amazon or Flipkart). `row` = the ecom_ratings row, or undefined if nothing captured yet.
+function ratingCardHtml(source, row) {
+  const title = `<div class="kpi-label" style="margin-bottom:8px;">${source}</div>`;
+  if (!row || row.rating_avg == null) {
+    return `<div class="kpi">${title}<div style="font-size:12px; color:var(--text-faint);">Rating not captured yet</div></div>`;
+  }
+  const n = row.rating_count;
+  const lowSample = n != null && n < 30;          // a rating from a handful of people says little
+  const stars = [5, 4, 3, 2, 1].map(k => ({ k, c: row['star_' + k] }));
+  const starTotal = stars.reduce((a, x) => a + (x.c || 0), 0);
+  const bars = starTotal > 0 ? stars.map(x => {
+    const pct = Math.round((x.c || 0) / starTotal * 100);
+    return `<div style="display:flex; align-items:center; gap:8px; font-size:11px; margin-top:4px;">
+      <span style="width:22px; color:var(--text-dim);">${x.k}★</span>
+      <div class="score-bar-track" style="flex:1;"><div class="score-bar-fill" style="width:${pct}%; background:${x.k >= 4 ? 'var(--pos)' : x.k === 3 ? 'var(--neu)' : 'var(--neg)'};"></div></div>
+      <span style="width:34px; text-align:right; color:var(--text-faint); font-family:var(--mono);">${pct}%</span>
+    </div>`;
+  }).join('') : '';
+  return `<div class="kpi">
+    ${title}
+    <div style="display:flex; align-items:baseline; gap:8px;">
+      <span class="kpi-value" style="color:${row.rating_avg >= 4 ? 'var(--pos)' : row.rating_avg >= 3 ? 'var(--neu)' : 'var(--neg)'};">${Number(row.rating_avg).toFixed(2)}</span>
+      <span style="font-size:13px; color:var(--text-dim);">★ out of 5</span>
+    </div>
+    <div class="kpi-sub">${n != null ? n.toLocaleString('en-IN') + (n === 1 ? ' rating' : ' ratings') : ''}${row.review_count != null ? ' · ' + row.review_count.toLocaleString('en-IN') + ' written reviews' : ''}</div>
+    ${lowSample ? `<div style="font-size:11px; color:var(--neu); margin-top:6px;">⚠ Very few ratings (${n}) — treat the average with caution${source === 'Amazon' ? '; this may be a reseller listing' : ''}</div>` : ''}
+    ${bars}
+    <div style="font-size:10.5px; color:var(--text-faint); margin-top:8px;">Captured ${row.captured_on}${source === 'Amazon' ? ' · star split is approximate (Amazon shows only %)' : ''}</div>
+  </div>`;
+}
+
+// Fills the "Ratings" panel on the Model Deep-Dive page for one model.
+function renderRatingBox(modelId) {
+  const box = document.getElementById('ratingBox');
+  if (!box || STATE.selectedModelId !== modelId) return;       // user moved to another model/page meanwhile
+  const rows = (STATE.ecomRatings || []).filter(r => String(r.model_id) === String(modelId));
+  const amazon = rows.find(r => r.source === 'Amazon');
+  const flipkart = rows.find(r => r.source === 'Flipkart');
+  box.innerHTML = `
+    <div class="panel" style="margin-bottom:18px;">
+      <div class="panel-title">⭐ E-com Ratings <span style="font-weight:400; color:var(--text-faint); font-size:11px;">— what buyers rated the product (all-time, not limited to the sentiment window)</span></div>
+      <div class="grid-4" style="grid-template-columns:repeat(2, minmax(0, 1fr));">
+        ${ratingCardHtml('Flipkart', flipkart)}
+        ${ratingCardHtml('Amazon', amazon)}
+      </div>
+    </div>`;
 }
 
 // Fetches the comment texts of ONE model (cached for the session) and fills the "Comment" cells of the table.
