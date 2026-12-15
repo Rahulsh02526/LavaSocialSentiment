@@ -106,6 +106,7 @@ module.exports = async (req, res) => {
   }
 
   try {
+    const t0 = Date.now();                       // timing, shown in the browser's Network → data → Timing / Headers
     const supabase = getSupabaseClient();
 
     const [modelsRes, specsRes, videoMapRes, assetsRes, progressRes] = await Promise.all([
@@ -116,6 +117,7 @@ module.exports = async (req, res) => {
       supabase.from('fetch_progress').select('*'),
     ]);
 
+    const tSmall = Date.now() - t0;
     // Check the small queries first (we need the model list for the comment fetch below)
     for (const [name, r] of [
       ['models', modelsRes], ['specs', specsRes],
@@ -129,6 +131,7 @@ module.exports = async (req, res) => {
     // Why per model: OFFSET paging over the whole table gets slower and slower (page 160 must skip 160,000 rows);
     // per model the offset stays small and the model_id index is used. Several models are read at the same time.
     const comments = await fetchCommentsByModel(supabase, modelsRes.data.map(m => m.model_id));
+    const tComments = Date.now() - t0 - tSmall;
 
     // fold specs into a model_id-keyed map (matches the old STATE.specs shape)
     const specsByModelId = {};
@@ -154,6 +157,9 @@ module.exports = async (req, res) => {
       });
     });
 
+    // Version marker + server-side timing (visible in Chrome: Network → data → Headers). Safe to leave in.
+    res.setHeader('X-Data-Version', 'per-model-v2');
+    res.setHeader('Server-Timing', `small;dur=${tSmall}, comments;dur=${tComments}, total;dur=${Date.now() - t0}`);
     res.status(200).json({
       phones: modelsRes.data,
       specs: specsByModelId,
