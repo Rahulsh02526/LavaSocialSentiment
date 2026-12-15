@@ -15,9 +15,11 @@ const { getSupabaseClient } = require('../lib/supabase');
 const { requireAdmin } = require('../lib/auth');
 
 // Allowed models. Frontend sends the short key, never a raw model id.
+// Prices per million tokens (input / output), from the Anthropic Console: Haiku 5.5 = $0.10 / $0.50,
+// Sonnet 5.5 = $2 / $10 (the older Sonnet 4.6 was $3 / $15). Haiku is ~30x cheaper than the old Sonnet 4.6.
 const MODELS = {
-  haiku:  'claude-haiku-4-5',
-  sonnet: 'claude-sonnet-4-6',
+  haiku:  'claude-haiku-5-5',
+  sonnet: 'claude-sonnet-5-5',
 };
 const DEFAULT_MODEL = 'haiku';
 
@@ -117,10 +119,11 @@ module.exports = async (req, res) => {
       if (t) parsedTags[i] = t; else needClaude.push(i);
     });
 
-    // 2) Call Claude only for the rest
-    if (needClaude.length > 0) {
-      const userContent = needClaude.map((idx, n) => `[${n}] ${comments[idx].comment_text}`).join('\n\n');
-
+    // 2) Call Claude only for the rest.
+    //    If a batch fails (reply cut off, bad JSON, wrong number of tags) it is split in two halves and each half
+    //    is tried again - down to single comments - so one awkward comment cannot sink a whole batch of 25.
+    async function tagTexts(texts) {
+      const userContent = texts.map((t, n) => `[${n}] ${t}`).join('\n\n');
       const claudeRes = await fetch('https://api.anthropic.com/v1/messages', {
         method: 'POST',
         headers: {
@@ -130,23 +133,36 @@ module.exports = async (req, res) => {
         },
         body: JSON.stringify({
           model: modelId,
-          max_tokens: 4000,
+          max_tokens: 8000,                       // was 4000: long comments could cut the JSON reply short
           system: TAGGING_SYSTEM_PROMPT,
-          messages: [{ role: 'user', content: `Tag these ${needClaude.length} comments:\n\n${userContent}` }],
+          messages: [{ role: 'user', content: `Tag these ${texts.length} comments:\n\n${userContent}` }],
         }),
       });
-
       const claudeData = await claudeRes.json();
       if (!claudeRes.ok) {
-        throw new Error(claudeData?.error?.message || `Claude API returned ${claudeRes.status}`);
+        const err = new Error(claudeData?.error?.message || `Claude API returned ${claudeRes.status}`);
+        err.noSplit = true;                       // API-level problem (key, limit, overload): splitting will not help
+        throw err;
       }
       const textBlock = (claudeData.content || []).find(b => b.type === 'text');
       if (!textBlock) throw new Error('No text content in Claude response');
-
       const arr = parseJsonArray(textBlock.text);
-      if (!Array.isArray(arr) || arr.length !== needClaude.length) {
-        throw new Error(`Expected ${needClaude.length} tags, got ${Array.isArray(arr) ? arr.length : 'non-array'}`);
+      if (!Array.isArray(arr) || arr.length !== texts.length) {
+        throw new Error(`Expected ${texts.length} tags, got ${Array.isArray(arr) ? arr.length : 'non-array'}`);
       }
+      return arr;
+    }
+    async function tagWithSplit(texts) {
+      try { return await tagTexts(texts); }
+      catch (e) {
+        if (e.noSplit || texts.length <= 1) throw e;
+        console.warn(`Tag batch of ${texts.length} failed (${e.message}) - retrying in two halves`);
+        const mid = Math.ceil(texts.length / 2);
+        return [...await tagWithSplit(texts.slice(0, mid)), ...await tagWithSplit(texts.slice(mid))];
+      }
+    }
+    if (needClaude.length > 0) {
+      const arr = await tagWithSplit(needClaude.map(idx => comments[idx].comment_text));
       needClaude.forEach((idx, n) => { parsedTags[idx] = arr[n]; });
     }
 
