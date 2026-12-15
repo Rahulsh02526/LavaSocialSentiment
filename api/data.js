@@ -6,8 +6,9 @@
 //   1. The comment TEXT is no longer sent here (it was most of the 61 MB). The dashboard only needs
 //      id / model / source / date / rating / tag. Text is fetched per model on demand:
 //        GET /api/data?mode=texts&model_id=12   → { texts: { <comment id>: "text", ... } }
-//   2. Pages of 1000 rows are fetched in PARALLEL (8 at a time) instead of one after another,
-//      and every paged query has an ORDER BY so pages never overlap or skip rows.
+//   2. Comments are read MODEL BY MODEL (10 models at a time) with their tag joined in the same query,
+//      instead of one giant OFFSET-paged scan of the whole table (which got slower with every page).
+//      Every paged query has an ORDER BY so pages never overlap or skip rows.
 
 const { getSupabaseClient } = require('../lib/supabase');
 const { requireViewer } = require('../lib/auth');
@@ -35,6 +36,41 @@ async function fetchAllPages(supabase, table, select, orderCol, extra = q => q) 
   }
   await Promise.all(Array.from({ length: Math.min(PARALLEL, pages) }, worker));
   return [].concat(...results);
+}
+
+// Reads every comment of every model, with its tag, in small per-model pages. 10 models at a time.
+// Returns the same shape the frontend always had: { id, model_id, source, comment_date, rating, tag: {...} | null }
+async function fetchCommentsByModel(supabase, modelIds) {
+  const PAGE = 1000, PARALLEL = 10;
+  const perModel = new Array(modelIds.length);
+  let next = 0;
+  async function worker() {
+    while (true) {
+      const i = next++;
+      if (i >= modelIds.length) return;
+      const rows = [];
+      for (let from = 0; ; from += PAGE) {
+        // tags(...) = the tag row of each comment, joined by the database in the same query
+        const { data, error } = await supabase.from('comments')
+          .select('id, model_id, source, comment_date, rating, tags(sentiment, mentions, narrative, strategic_theme)')
+          .eq('model_id', modelIds[i]).order('id').range(from, from + PAGE - 1);
+        if (error) throw new Error(`comments query failed (model ${modelIds[i]}): ${error.message}`);
+        rows.push(...(data || []));
+        if (!data || data.length < PAGE) break;
+      }
+      perModel[i] = rows;
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(PARALLEL, modelIds.length) }, worker));
+  const out = [];
+  for (const rows of perModel) {
+    for (const r of rows) {
+      const t = Array.isArray(r.tags) ? r.tags[0] : r.tags;       // one tag row (object) or a list, depending on the relation type
+      const { tags, ...c } = r;
+      out.push({ ...c, tag: t ? { sentiment: t.sentiment, mentions: t.mentions, narrative: t.narrative, strategic_theme: t.strategic_theme } : null });
+    }
+  }
+  return out;
 }
 
 module.exports = async (req, res) => {
@@ -80,15 +116,7 @@ module.exports = async (req, res) => {
       supabase.from('fetch_progress').select('*'),
     ]);
 
-    // comments and tags are far more than 1000 rows. Comments: WITHOUT comment_text (see header).
-    // `rating` is kept (small) so the rating-based tagging shortcut and rating views can use it.
-    const [commentsData, tagsData] = await Promise.all([
-      fetchAllPages(supabase, 'comments', 'id, model_id, source, comment_date, rating', 'id'),
-      fetchAllPages(supabase, 'tags', 'comment_id, sentiment, mentions, narrative, strategic_theme', 'comment_id'),
-    ]);
-    const commentsRes = { data: commentsData, error: null };
-    const tagsRes = { data: tagsData, error: null };
-
+    // Check the small queries first (we need the model list for the comment fetch below)
     for (const [name, r] of [
       ['models', modelsRes], ['specs', specsRes],
       ['video_map', videoMapRes], ['marketing_assets', assetsRes],
@@ -97,19 +125,10 @@ module.exports = async (req, res) => {
       if (r.error) throw new Error(`${name} query failed: ${r.error.message}`);
     }
 
-    // fold tags into comments by comment id, so the frontend gets the same
-    // shape it expects (comment.tag = {...}) without a separate join step client-side
-    const tagsByCommentId = {};
-    tagsRes.data.forEach(t => { tagsByCommentId[t.comment_id] = t; });
-    const comments = commentsRes.data.map(c => ({
-      ...c,
-      tag: tagsByCommentId[c.id] ? {
-        sentiment: tagsByCommentId[c.id].sentiment,
-        mentions: tagsByCommentId[c.id].mentions,
-        narrative: tagsByCommentId[c.id].narrative,
-        strategic_theme: tagsByCommentId[c.id].strategic_theme,
-      } : null,
-    }));
+    // Comments (WITHOUT comment_text, see header) with their tag attached, read MODEL BY MODEL.
+    // Why per model: OFFSET paging over the whole table gets slower and slower (page 160 must skip 160,000 rows);
+    // per model the offset stays small and the model_id index is used. Several models are read at the same time.
+    const comments = await fetchCommentsByModel(supabase, modelsRes.data.map(m => m.model_id));
 
     // fold specs into a model_id-keyed map (matches the old STATE.specs shape)
     const specsByModelId = {};
