@@ -13,13 +13,17 @@
 //    → inserts only NEW reviews and replies { added, attempted }.
 //      The scraper stops paging as soon as a page adds 0 new reviews (= it reached already-known reviews).
 //
-// Auth for (2) and (3): EITHER the admin token (x-auth-token) OR "Authorization: Bearer <SCRAPER_TOKEN>"
+// 4) POST /api/comments?action=ecom-rating   (collector)  Body: { model_id, source, rating_avg, rating_count, review_count, stars:{1..5} }
+//    → saves today's Amazon/Flipkart rating summary into `ecom_ratings` (one row per model+source+day).
+// 5) GET  /api/comments?action=ecom-ratings   (dashboard, viewer login) → latest rating row per model+source.
+//
+// Auth for (2), (3) and (4): EITHER the admin token (x-auth-token) OR "Authorization: Bearer <SCRAPER_TOKEN>"
 //   (SCRAPER_TOKEN = a new env var on Vercel; CRON_SECRET also works). So the scraper never needs your admin password.
 // CORS is enabled for these two actions for amazon.in / flipkart.com only (browser-only collector).
 // ────────────────────────────────────────────────────────────────────────────
 
 const { getSupabaseClient } = require('../lib/supabase');
-const { requireAdmin } = require('../lib/auth');
+const { requireAdmin, requireViewer } = require('../lib/auth');
 
 // Same hashing as before, so scraped reviews dedupe against manually pasted ones with identical text.
 function hashText(str) {
@@ -76,7 +80,27 @@ module.exports = async (req, res) => {
       if (error) throw new Error(error.message);
       const today = new Date().toISOString().slice(0, 10);
       // Only models whose sentiment window is still open (older ones would be ignored in scoring anyway)
-      const targets = (data || []).filter(m => !m.sentiment_frozen_at || m.sentiment_frozen_at >= today);
+      const open = (data || []).filter(m => !m.sentiment_frozen_at || m.sentiment_frozen_at >= today);
+
+      // How many Amazon / Flipkart reviews are already saved per model. The collector uses it to SKIP models that
+      // are already well covered (so a restarted backfill does not redo finished models). Read in pages of 1000.
+      const have = {};
+      for (let from = 0; ; from += 1000) {
+        const { data: rows, error: cErr } = await supabase
+          .from('comments').select('model_id, source').in('source', ['Amazon', 'Flipkart'])
+          .order('id').range(from, from + 999);
+        if (cErr) throw new Error(cErr.message);
+        (rows || []).forEach(r => {
+          const h = have[r.model_id] = have[r.model_id] || { Amazon: 0, Flipkart: 0 };
+          h[r.source]++;
+        });
+        if (!rows || rows.length < 1000) break;
+      }
+      const targets = open.map(m => ({
+        ...m,
+        have_amazon: (have[m.model_id] || {}).Amazon || 0,
+        have_flipkart: (have[m.model_id] || {}).Flipkart || 0,
+      }));
       return res.status(200).json({ targets });
     } catch (e) {
       console.error('ecom-targets failed:', e);
@@ -116,6 +140,52 @@ module.exports = async (req, res) => {
       return res.status(200).json({ added: (data || []).length, attempted: rows.length });
     } catch (e) {
       console.error('ecom-ingest failed:', e);
+      return res.status(500).json({ error: e.message });
+    }
+  }
+
+  // ── (4) Rating summary from the collector: average stars + how many people rated + star-wise counts ──
+  if (action === 'ecom-rating') {
+    if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+    if (!allowScraperOrAdmin(req, res)) return;
+    const { model_id, source, rating_avg, rating_count, review_count, stars } = req.body || {};
+    if (!model_id || !['Amazon', 'Flipkart'].includes(source)) {
+      return res.status(400).json({ error: 'Body must include model_id and source (Amazon|Flipkart).' });
+    }
+    const num = v => (Number.isFinite(Number(v)) && v !== null && v !== '' ? Number(v) : null);
+    const int = v => (num(v) === null ? null : Math.round(num(v)));
+    try {
+      const supabase = getSupabaseClient();
+      const row = {
+        model_id, source,
+        captured_on: new Date().toISOString().slice(0, 10),
+        rating_avg: num(rating_avg) !== null && num(rating_avg) >= 0 && num(rating_avg) <= 5 ? num(rating_avg) : null,
+        rating_count: int(rating_count), review_count: int(review_count),
+        star_1: int(stars && stars[1]), star_2: int(stars && stars[2]), star_3: int(stars && stars[3]),
+        star_4: int(stars && stars[4]), star_5: int(stars && stars[5]),
+      };
+      const { error } = await supabase.from('ecom_ratings').upsert(row, { onConflict: 'model_id,source,captured_on' });
+      if (error) throw new Error(error.message);
+      return res.status(200).json({ saved: true });
+    } catch (e) {
+      console.error('ecom-rating failed:', e);
+      return res.status(500).json({ error: e.message });
+    }
+  }
+
+  // ── (5) Dashboard read: latest rating row per model + source (newest day wins) ──
+  if (action === 'ecom-ratings') {
+    if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    if (!requireViewer(req, res)) return;
+    try {
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase.from('ecom_ratings').select('*').order('captured_on', { ascending: false }).limit(5000);
+      if (error) throw new Error(error.message);
+      const latest = {};
+      for (const r of data || []) { const k = r.model_id + '|' + r.source; if (!latest[k]) latest[k] = r; }
+      return res.status(200).json({ ratings: Object.values(latest) });
+    } catch (e) {
+      console.error('ecom-ratings failed:', e);
       return res.status(500).json({ error: e.message });
     }
   }
