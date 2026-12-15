@@ -257,7 +257,7 @@ function renderModelDeepDiveBody() {
               <tr>
                 <td><span class="src-badge ${c.source.toLowerCase()}">${c.source}</span></td>
                 <td>${inWindow ? '<span class="badge pos">In</span>' : '<span class="badge gray">Out</span>'}</td>
-                <td style="max-width:380px; white-space:normal; font-size:12.5px;">${escapeHtml(c.comment_text)}</td>
+                <td class="cmt-text" data-cid="${escapeHtml(c.id)}" style="max-width:380px; white-space:normal; font-size:12.5px;">${(STATE.textCache && STATE.textCache[phone.model_id]) ? escapeHtml(STATE.textCache[phone.model_id][c.id] || '') : '<span style="color:var(--text-faint);">loading…</span>'}</td>
                 <td>${c.tag ? sentBadge(c.tag.sentiment) : '<span class="badge gray">untagged</span>'}</td>
                 <td style="font-size:12px; white-space:normal; max-width:160px; color:var(--text-dim);">${c.tag ? escapeHtml(c.tag.narrative||'–') : '–'}</td>
               </tr>
@@ -268,6 +268,24 @@ function renderModelDeepDiveBody() {
     </div>
   `;
   renderMarketingAssetsBox(phone.model_id);
+  loadModelTexts(phone.model_id);          // comment texts are NOT in the main data load any more; fetch this model's now
+}
+
+// Fetches the comment texts of ONE model (cached for the session) and fills the "Comment" cells of the table.
+async function loadModelTexts(modelId) {
+  STATE.textCache = STATE.textCache || {};
+  if (!STATE.textCache[modelId]) {
+    try {
+      const r = await apiGet('/api/data?mode=texts&model_id=' + encodeURIComponent(modelId));
+      STATE.textCache[modelId] = r.texts || {};
+    } catch (e) {
+      document.querySelectorAll('#view-model td.cmt-text').forEach(td => { td.textContent = '(could not load text: ' + e.message + ')'; });
+      return;
+    }
+  }
+  const texts = STATE.textCache[modelId];
+  // only fill the table if the user is still looking at this model
+  document.querySelectorAll('#view-model td.cmt-text').forEach(td => { td.textContent = texts[td.getAttribute('data-cid')] || ''; });
 }
 
 // ============================================================
