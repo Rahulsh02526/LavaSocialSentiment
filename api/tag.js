@@ -42,8 +42,14 @@ gaming_identity | value_seeking | camera_aspiration | social_signaling | trust_d
 CONFIDENCE — also give "confidence": an integer 1-5 = how sure you are that you understood the comment correctly (language, Hinglish/regional words, slang, sarcasm, typos).
 5 = fully clear, 4 = clear, 3 = some words/meaning uncertain, 2 = mostly guessing, 1 = could not really understand it. Be honest - do not default to 5.
 
+RELEVANCE — also give "relevance": which phone is the comment about? Each comment is prefixed with the phone the page/video is about, e.g. "(about: Vivo T5 5G)".
+"this_phone" = opinion, experience, complaint, praise or a question about THAT phone (a purchase/price/launch question about it counts).
+"other_phone" = mainly about a different phone or brand (e.g. "Poco ka gpu powerful hai" under a Vivo video, or comparing/asking about another model).
+"none" = not about any phone: greetings, festival wishes, "first comment", emoji only, spam, self-promotion, channel chatter, random talk.
+IMPORTANT: if relevance is "other_phone" or "none", set sentiment "neutral", mentions [], narrative null, strategic_theme null.
+
 Respond ONLY with a JSON array, one object per input comment, in the same order as input, with this exact shape:
-{"sentiment": "positive|negative|neutral|mixed", "mentions": [{"parameter": "battery", "sentiment": "positive"}], "narrative": "short phrase or null", "strategic_theme": "one of the 8 themes or null", "confidence": 4}
+{"sentiment": "positive|negative|neutral|mixed", "mentions": [{"parameter": "battery", "sentiment": "positive"}], "narrative": "short phrase or null", "strategic_theme": "one of the 8 themes or null", "confidence": 4, "relevance": "this_phone|other_phone|none"}
 
 If a comment has no clear parameter, use [{"parameter": "overall", "sentiment": "..."}].
 No preamble, no markdown fences, no explanation. Just the JSON array.`;
@@ -62,6 +68,7 @@ function shortcutTag(c) {
     narrative: null,
     strategic_theme: null,
     confidence: 5,                 // rating-based, nothing to misunderstand
+    relevance: 'this_phone',       // a star-rated review is about the phone it sits under
   };
 }
 
@@ -100,20 +107,30 @@ module.exports = async (req, res) => {
   try {
     // 0) Load text + star rating for comments the browser sent without text
     const supabase = getSupabaseClient();
-    const needLoad = comments.filter(c => !c.comment_text).map(c => c.id);
+    const needLoad = comments.filter(c => !c.comment_text || !c.model_id).map(c => c.id);
     if (needLoad.length) {
-      const { data: found, error: loadErr } = await supabase.from('comments').select('id, comment_text, rating').in('id', needLoad);
+      const { data: found, error: loadErr } = await supabase.from('comments').select('id, comment_text, rating, model_id').in('id', needLoad);
       if (loadErr) throw new Error(`Could not load comments: ${loadErr.message}`);
       const byId = {};
       (found || []).forEach(r => { byId[r.id] = r; });
       comments.forEach(c => {
-        if (c.comment_text) return;
         const r = byId[c.id];
-        if (!r || !r.comment_text) throw new Error(`Comment ${c.id} not found in database`);
-        c.comment_text = r.comment_text;
-        c.rating = r.rating;
+        if (!c.comment_text && (!r || !r.comment_text)) throw new Error(`Comment ${c.id} not found in database`);
+        if (!c.comment_text) { c.comment_text = r.comment_text; c.rating = r.rating; }
+        if (r) c.model_id = r.model_id;
       });
     }
+    // Phone names (small table) so Claude knows WHICH phone each comment sits under -> can spot comments about other phones
+    const names = {};
+    const mids = [...new Set(comments.map(c => c.model_id).filter(Boolean))];
+    if (mids.length) {
+      const { data: ms } = await supabase.from('models').select('*').in('model_id', mids);
+      (ms || []).forEach(m => {
+        const mdl = m.model || m.model_id;
+        names[m.model_id] = (m.brand && !String(mdl).toLowerCase().startsWith(String(m.brand).toLowerCase())) ? `${m.brand} ${mdl}` : mdl;
+      });
+    }
+    const forClaude = c => names[c.model_id] ? `(about: ${names[c.model_id]}) ${c.comment_text}` : c.comment_text;
 
     // 1) Split: shortcut-able vs needs Claude. Keep original positions.
     const parsedTags = new Array(comments.length).fill(null);
@@ -166,7 +183,7 @@ module.exports = async (req, res) => {
       }
     }
     if (needClaude.length > 0) {
-      const arr = await tagWithSplit(needClaude.map(idx => comments[idx].comment_text));
+      const arr = await tagWithSplit(needClaude.map(idx => forClaude(comments[idx])));
       needClaude.forEach((idx, n) => { parsedTags[idx] = arr[n]; });
     }
 
@@ -177,6 +194,11 @@ module.exports = async (req, res) => {
       const conf = Math.round(Number(parsedTags[i].confidence));
       parsedTags[i].confidence = (conf >= 1 && conf <= 5) ? conf : null;
       parsedTags[i].tagged_by = shortcutTag(c) ? 'rating' : modelKey;
+      // relevance: validate; comments not about THIS phone must not count as opinions on it
+      if (!['this_phone', 'other_phone', 'none'].includes(parsedTags[i].relevance)) parsedTags[i].relevance = 'this_phone';
+      if (parsedTags[i].relevance !== 'this_phone') {
+        Object.assign(parsedTags[i], { sentiment: 'neutral', mentions: [], narrative: null, strategic_theme: null });
+      }
       return {
         comment_id: c.id,
         sentiment: parsedTags[i].sentiment,
@@ -185,13 +207,14 @@ module.exports = async (req, res) => {
         strategic_theme: parsedTags[i].strategic_theme,
         confidence: parsedTags[i].confidence,
         tagged_by: parsedTags[i].tagged_by,
+        relevance: parsedTags[i].relevance,
       };
     });
     let { error: upsertError } = await supabase.from('tags').upsert(rows, { onConflict: 'comment_id' });
-    if (upsertError && /confidence|tagged_by/i.test(upsertError.message)) {
+    if (upsertError && /confidence|tagged_by|relevance/i.test(upsertError.message)) {
       // columns not created yet -> save without them so tagging still works (run the SQL to enable confidence)
       console.warn('tags.confidence/tagged_by missing - saving without them');
-      const plain = rows.map(({ confidence, tagged_by, ...r }) => r);
+      const plain = rows.map(({ confidence, tagged_by, relevance, ...r }) => r);
       ({ error: upsertError } = await supabase.from('tags').upsert(plain, { onConflict: 'comment_id' }));
     }
     if (upsertError) throw new Error(`Failed to save tags: ${upsertError.message}`);
