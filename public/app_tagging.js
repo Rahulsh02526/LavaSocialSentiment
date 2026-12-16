@@ -14,7 +14,7 @@ let taggingInProgress = false;
 let taggingProgress = { done: 0, total: 0 };
 
 // User choices (kept in memory so re-render does not reset them)
-let taggingOpts = { model: 'haiku', source: 'ecom', cap: 500 };
+let taggingOpts = { model: 'haiku', source: 'ecom', cap: 500, maxConf: 3 };   // maxConf: 'recheck' picks Haiku tags with confidence <= this
 
 function isEcomSource(s) { return s === 'Amazon' || s === 'Flipkart'; }
 
@@ -24,6 +24,13 @@ function isEcomSource(s) { return s === 'Amazon' || s === 'Flipkart'; }
 // P3: YouTube of models with ZERO existing tags
 // P4: YouTube of models that already have some tags
 function getTaggingQueue(applyCap) {
+  // RE-CHECK mode: comments already tagged by Haiku whose confidence is low -> tag again (with Sonnet)
+  if (taggingOpts.source === 'recheck') {
+    let q = STATE.comments.filter(c => c.tag && c.tag.tagged_by === 'haiku' && c.tag.confidence != null && c.tag.confidence <= Number(taggingOpts.maxConf));
+    const cap = Number(taggingOpts.cap) || 0;
+    if (applyCap && cap > 0) q = q.slice(0, cap);
+    return q;
+  }
   const allUntagged = STATE.comments.filter(c => !c.tag);
   const taggedModelIds = new Set(STATE.comments.filter(c => c.tag).map(c => c.model_id));
   const p1 = [], p2 = [], p3 = [], p4 = [];
@@ -90,8 +97,8 @@ function renderTaggingView() {
       <div style="display:flex; gap:14px; align-items:flex-end; flex-wrap:wrap; margin-top:12px;">
         <label style="font-size:12px; color:var(--text-dim);">Model<br>
           <select onchange="setTaggingOpt('model', this.value)" ${taggingInProgress?'disabled':''}>
-            <option value="haiku"  ${taggingOpts.model==='haiku'?'selected':''}>Haiku (cheap, fast)</option>
-            <option value="sonnet" ${taggingOpts.model==='sonnet'?'selected':''}>Sonnet (more accurate)</option>
+            <option value="haiku"  ${taggingOpts.model==='haiku'?'selected':''}>Haiku 5.5 (cheapest, ~₹0.004 per comment)</option>
+            <option value="sonnet" ${taggingOpts.model==='sonnet'?'selected':''}>Sonnet 5.5 (more accurate, ~₹0.06 per comment)</option>
           </select>
         </label>
         <label style="font-size:12px; color:var(--text-dim);">Source<br>
@@ -99,6 +106,7 @@ function renderTaggingView() {
             <option value="ecom" ${taggingOpts.source==='ecom'?'selected':''}>E-com only (Amazon + Flipkart)</option>
             <option value="yt"   ${taggingOpts.source==='yt'?'selected':''}>YouTube only</option>
             <option value="all"  ${taggingOpts.source==='all'?'selected':''}>All (e-com first)</option>
+            <option value="recheck" ${taggingOpts.source==='recheck'?'selected':''}>Re-check low-confidence Haiku tags (uses Sonnet)</option>
           </select>
         </label>
         <label style="font-size:12px; color:var(--text-dim);">Max per run (0 = no limit)<br>
@@ -107,6 +115,7 @@ function renderTaggingView() {
         </label>
       </div>
 
+      ${confidenceBoxHtml()}
       <div style="display:flex; gap:10px; align-items:center; margin-top:12px;">
         <button class="primary" onclick="${isAdminLoggedIn() ? 'runTagging()' : 'promptAdminLoginRedirect()'}" ${queueCount===0||taggingInProgress?'disabled':''} id="runTagBtn">
           ${taggingInProgress ? '<span class="spinner"></span> Tagging...' : (isAdminLoggedIn() ? `Tag ${queueCount} Comment${queueCount===1?'':'s'}` : 'Admin Login Required')}
@@ -123,6 +132,23 @@ function renderTaggingView() {
       <div id="recentTaggedBox">${renderRecentTagged()}</div>
     </div>
   `;
+}
+
+// Shows how many Haiku tags fall at each confidence level; the re-check threshold is chosen here.
+function confidenceBoxHtml() {
+  const h = STATE.comments.filter(c => c.tag && c.tag.tagged_by === 'haiku' && c.tag.confidence != null);
+  if (!h.length && taggingOpts.source !== 'recheck') return '';
+  const n = [0,0,0,0,0,0]; h.forEach(c => { n[c.tag.confidence]++; });
+  const low = h.filter(c => c.tag.confidence <= Number(taggingOpts.maxConf)).length;
+  return `<div class="notice" style="margin-top:12px;">
+    <b>Haiku confidence</b> (5 = fully understood, 1 = guessing) —
+    ${[5,4,3,2,1].map(k => `${k}★: ${n[k]}`).join(' · ')}
+    ${h.length ? `<br>Re-check threshold:
+      <select onchange="setTaggingOpt('maxConf', this.value)" ${taggingInProgress?'disabled':''}>
+        ${[1,2,3,4].map(k => `<option value="${k}" ${Number(taggingOpts.maxConf)===k?'selected':''}>confidence ≤ ${k}</option>`).join('')}
+      </select>
+      → ${low} comments would be re-tagged with Sonnet (choose Source: "Re-check low-confidence…").` : ''}
+  </div>`;
 }
 
 function renderRecentTagged() {
@@ -177,7 +203,7 @@ async function runTagging() {
     try {
       // only ids go to the server; it loads the text + star rating from the database itself
       const result = await apiPost('/api/tag', {
-        model: taggingOpts.model,
+        model: taggingOpts.source === 'recheck' ? 'sonnet' : taggingOpts.model,   // re-check always uses Sonnet
         comments: batch.map(c => ({ id: c.id })),
       });
       for (let i = 0; i < batch.length; i++) {
