@@ -147,7 +147,9 @@ function confidenceBoxHtml() {
       <select onchange="setTaggingOpt('maxConf', this.value)" ${taggingInProgress?'disabled':''}>
         ${[1,2,3,4].map(k => `<option value="${k}" ${Number(taggingOpts.maxConf)===k?'selected':''}>confidence ≤ ${k}</option>`).join('')}
       </select>
-      → ${low} comments would be re-tagged with Sonnet (choose Source: "Re-check low-confidence…").` : ''}
+      → ${low} comments would be re-tagged with Sonnet (choose Source: "Re-check low-confidence…").
+      <br><button onclick="showConfReview()" style="margin-top:8px;">🔍 Show comments with their confidence (to check)</button>` : ''}
+    <div id="confReview"></div>
   </div>`;
 }
 
@@ -229,4 +231,41 @@ async function runTagging() {
   if (failedBatches > 0) {
     alert(`Tagging finished with ${failedBatches} batch(es) failed — those comments remain untagged. Click "Tag" again to retry just those.`);
   }
+}
+
+
+// ------------------------------------------------------------
+// Lets you READ the comments next to Haiku's confidence, to judge whether the confidence score is trustworthy.
+// Shows up to 25 low-confidence comments (<= threshold) + 10 high-confidence (5) ones for comparison.
+// Comment texts are fetched per model on demand (same endpoint the Model Deep-Dive uses).
+// ------------------------------------------------------------
+async function showConfReview() {
+  const box = document.getElementById('confReview');
+  if (!box) return;
+  const hk = STATE.comments.filter(c => c.tag && c.tag.tagged_by === 'haiku' && c.tag.confidence != null);
+  const low  = hk.filter(c => c.tag.confidence <= Number(taggingOpts.maxConf)).slice(0, 25);
+  const high = hk.filter(c => c.tag.confidence === 5).slice(0, 10);
+  const rows = [...low, ...high];
+  if (!rows.length) { box.innerHTML = '<div style="margin-top:8px;">No Haiku-tagged comments with confidence yet.</div>'; return; }
+  box.innerHTML = '<div style="margin-top:8px;">Loading comment texts…</div>';
+  // fetch texts of the models involved (cached in STATE.textCache)
+  const modelIds = [...new Set(rows.map(c => c.model_id))];
+  await Promise.all(modelIds.map(m => loadModelTexts(m)));
+  const textOf = c => c.comment_text || (STATE.textCache[c.model_id] || {})[c.id] || '(text not found)';
+  const row = c => {
+    const ph = STATE.phones.find(p => p.model_id === c.model_id);
+    return `<tr>
+      <td style="white-space:nowrap;">${ph ? ph.model : c.model_id}</td>
+      <td style="white-space:normal; max-width:420px; font-size:12px;">${escapeHtml(textOf(c).slice(0, 300))}</td>
+      <td><b>${c.tag.confidence}★</b></td>
+      <td>${sentBadge(c.tag.sentiment)}</td>
+      <td style="white-space:normal; font-size:12px;">${escapeHtml(c.tag.narrative || '–')}</td>
+    </tr>`;
+  };
+  const head = '<thead><tr><th>Model</th><th>Comment</th><th>Conf.</th><th>Sentiment</th><th>Narrative</th></tr></thead>';
+  box.innerHTML = `
+    <div style="margin-top:10px;"><b>Low confidence (≤ ${taggingOpts.maxConf})</b> — kya ye sach mein mushkil/confusing comments hain?</div>
+    <div class="table-wrap"><table>${head}<tbody>${low.map(row).join('')}</tbody></table></div>
+    <div style="margin-top:10px;"><b>High confidence (5)</b> — kya tag sahi hai?</div>
+    <div class="table-wrap"><table>${head}<tbody>${high.map(row).join('')}</tbody></table></div>`;
 }
