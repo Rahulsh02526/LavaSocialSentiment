@@ -52,7 +52,7 @@ async function fetchCommentsByModel(supabase, modelIds) {
       for (let from = 0; ; from += PAGE) {
         // tags(...) = the tag row of each comment, joined by the database in the same query
         const { data, error } = await supabase.from('comments')
-          .select('id, model_id, source, comment_date, rating, tags(sentiment, mentions, narrative, strategic_theme)')
+          .select('id, model_id, source, comment_date, rating, tags(sentiment, mentions, narrative, strategic_theme, confidence, tagged_by)')
           .eq('model_id', modelIds[i]).order('id').range(from, from + PAGE - 1);
         if (error) throw new Error(`comments query failed (model ${modelIds[i]}): ${error.message}`);
         rows.push(...(data || []));
@@ -67,7 +67,7 @@ async function fetchCommentsByModel(supabase, modelIds) {
     for (const r of rows) {
       const t = Array.isArray(r.tags) ? r.tags[0] : r.tags;       // one tag row (object) or a list, depending on the relation type
       const { tags, ...c } = r;
-      out.push({ ...c, tag: t ? { sentiment: t.sentiment, mentions: t.mentions, narrative: t.narrative, strategic_theme: t.strategic_theme } : null });
+      out.push({ ...c, tag: t ? { sentiment: t.sentiment, mentions: t.mentions, narrative: t.narrative, strategic_theme: t.strategic_theme, confidence: t.confidence, tagged_by: t.tagged_by } : null });
     }
   }
   return out;
