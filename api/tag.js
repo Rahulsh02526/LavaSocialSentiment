@@ -39,8 +39,11 @@ LAYER 3 — Narrative: Extract the core phrase that captures WHAT the person is 
 LAYER 4 — Strategic theme (assign ONE if clearly present, else null):
 gaming_identity | value_seeking | camera_aspiration | social_signaling | trust_deficit | performance_seeker | design_conscious | reliability_concern
 
+CONFIDENCE — also give "confidence": an integer 1-5 = how sure you are that you understood the comment correctly (language, Hinglish/regional words, slang, sarcasm, typos).
+5 = fully clear, 4 = clear, 3 = some words/meaning uncertain, 2 = mostly guessing, 1 = could not really understand it. Be honest - do not default to 5.
+
 Respond ONLY with a JSON array, one object per input comment, in the same order as input, with this exact shape:
-{"sentiment": "positive|negative|neutral|mixed", "mentions": [{"parameter": "battery", "sentiment": "positive"}], "narrative": "short phrase or null", "strategic_theme": "one of the 8 themes or null"}
+{"sentiment": "positive|negative|neutral|mixed", "mentions": [{"parameter": "battery", "sentiment": "positive"}], "narrative": "short phrase or null", "strategic_theme": "one of the 8 themes or null", "confidence": 4}
 
 If a comment has no clear parameter, use [{"parameter": "overall", "sentiment": "..."}].
 No preamble, no markdown fences, no explanation. Just the JSON array.`;
@@ -58,6 +61,7 @@ function shortcutTag(c) {
     mentions: [{ parameter: 'overall', sentiment }],
     narrative: null,
     strategic_theme: null,
+    confidence: 5,                 // rating-based, nothing to misunderstand
   };
 }
 
@@ -167,14 +171,29 @@ module.exports = async (req, res) => {
     }
 
     // 3) Save everything to Supabase
-    const rows = comments.map((c, i) => ({
-      comment_id: c.id,
-      sentiment: parsedTags[i].sentiment,
-      mentions: parsedTags[i].mentions,
-      narrative: parsedTags[i].narrative,
-      strategic_theme: parsedTags[i].strategic_theme,
-    }));
-    const { error: upsertError } = await supabase.from('tags').upsert(rows, { onConflict: 'comment_id' });
+    //    confidence (1-5) and tagged_by ('haiku'|'sonnet'|'rating') let us re-run only the doubtful Haiku tags with Sonnet.
+    //    Needs: ALTER TABLE tags ADD COLUMN confidence smallint, ADD COLUMN tagged_by text;  (see out/add_tag_confidence.sql)
+    const rows = comments.map((c, i) => {
+      const conf = Math.round(Number(parsedTags[i].confidence));
+      parsedTags[i].confidence = (conf >= 1 && conf <= 5) ? conf : null;
+      parsedTags[i].tagged_by = shortcutTag(c) ? 'rating' : modelKey;
+      return {
+        comment_id: c.id,
+        sentiment: parsedTags[i].sentiment,
+        mentions: parsedTags[i].mentions,
+        narrative: parsedTags[i].narrative,
+        strategic_theme: parsedTags[i].strategic_theme,
+        confidence: parsedTags[i].confidence,
+        tagged_by: parsedTags[i].tagged_by,
+      };
+    });
+    let { error: upsertError } = await supabase.from('tags').upsert(rows, { onConflict: 'comment_id' });
+    if (upsertError && /confidence|tagged_by/i.test(upsertError.message)) {
+      // columns not created yet -> save without them so tagging still works (run the SQL to enable confidence)
+      console.warn('tags.confidence/tagged_by missing - saving without them');
+      const plain = rows.map(({ confidence, tagged_by, ...r }) => r);
+      ({ error: upsertError } = await supabase.from('tags').upsert(plain, { onConflict: 'comment_id' }));
+    }
     if (upsertError) throw new Error(`Failed to save tags: ${upsertError.message}`);
 
     res.status(200).json({
