@@ -17,6 +17,8 @@
 //    → saves today's Amazon/Flipkart rating summary into `ecom_ratings` (one row per model+source+day).
 // 6) POST /api/comments?action=ecom-offer    (collector)  Body: { model_id, source, price, mrp, discount_pct, offers:[{type,text}] }
 // 7) GET  /api/comments?action=ecom-offers    (dashboard, viewer login) → latest offers row per model+source.
+// 8) POST /api/comments?action=ecom-spec-text (collector) Body: { model_id, source:'Amazon'|'Flipkart', url, text } -> Claude extracts specs -> table spec_sources
+// 9) GET  /api/comments?action=spec-verified&model_id=X (dashboard, viewer) -> verified specs of ONE model (2-source rule)
 // 5) GET  /api/comments?action=ecom-ratings   (dashboard, viewer login) → latest rating row per model+source.
 //
 // Auth for (2), (3) and (4): EITHER the admin token (x-auth-token) OR "Authorization: Bearer <SCRAPER_TOKEN>"
@@ -24,6 +26,7 @@
 // CORS is enabled for these two actions for amazon.in / flipkart.com only (browser-only collector).
 // ────────────────────────────────────────────────────────────────────────────
 
+const specs = require('../lib/specs');
 const { getSupabaseClient } = require('../lib/supabase');
 const { requireAdmin, requireViewer } = require('../lib/auth');
 
@@ -98,8 +101,16 @@ module.exports = async (req, res) => {
         });
         if (!rows || rows.length < 1000) break;
       }
+      // Which models already have specs saved from Amazon / Flipkart (specs do not change daily -> collector reads them once)
+      const haveSpec = {};
+      try {
+        const { data: sp } = await supabase.from('spec_sources').select('model_id, source').in('source', ['Amazon', 'Flipkart']);
+        (sp || []).forEach(r => { haveSpec[r.model_id + '|' + r.source] = true; });
+      } catch (_) { /* table not created yet */ }
       const targets = open.map(m => ({
         ...m,
+        have_spec_amazon: !!haveSpec[m.model_id + '|Amazon'],
+        have_spec_flipkart: !!haveSpec[m.model_id + '|Flipkart'],
         have_amazon: (have[m.model_id] || {}).Amazon || 0,
         have_flipkart: (have[m.model_id] || {}).Flipkart || 0,
       }));
@@ -240,6 +251,50 @@ module.exports = async (req, res) => {
       return res.status(200).json({ offers: Object.values(latest) });
     } catch (e) {
       console.error('ecom-offers failed:', e);
+      return res.status(500).json({ error: e.message });
+    }
+  }
+
+  // ── (8) Collector: raw spec text of the product page (Amazon "Technical details" / Flipkart "Specifications") ──
+  // The text is turned into fields by Claude (Haiku) and kept per model + source; verification happens when the dashboard reads.
+  if (action === 'ecom-spec-text') {
+    if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+    if (!allowScraperOrAdmin(req, res)) return;
+    const { model_id, source, url, text } = req.body || {};
+    if (!model_id || !['Amazon', 'Flipkart'].includes(source) || !text) {
+      return res.status(400).json({ error: 'Body must include model_id, source (Amazon|Flipkart) and text.' });
+    }
+    try {
+      const supabase = getSupabaseClient();
+      const { data: m } = await supabase.from('models').select('model').eq('model_id', model_id).single();
+      const fields = await specs.extractSpecs(text, { modelName: m && m.model, source });
+      const { error } = await supabase.from('spec_sources').upsert(
+        { model_id, source, url: url || null, fields, fetched_at: new Date().toISOString() }, { onConflict: 'model_id,source' });
+      if (error) throw new Error(error.message);
+      return res.status(200).json({ saved: true, fields_found: Object.keys(fields).length });
+    } catch (e) {
+      console.error('ecom-spec-text failed:', e);
+      return res.status(500).json({ error: e.message });
+    }
+  }
+
+  // ── (9) Dashboard read: the verified specs of ONE model ──
+  if (action === 'spec-verified') {
+    if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    if (!requireViewer(req, res)) return;
+    const model_id = req.query.model_id;
+    if (!model_id) return res.status(400).json({ error: 'model_id required' });
+    try {
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase.from('spec_sources').select('*').eq('model_id', model_id);
+      if (error) throw new Error(error.message);
+      return res.status(200).json({
+        fields: specs.FIELDS.map(f => ({ key: f.key, label: f.label, group: f.group })),
+        sources: (data || []).map(r => ({ source: r.source, fetched_at: r.fetched_at, url: r.url })),
+        verified: specs.verifyModel(data || []),
+      });
+    } catch (e) {
+      console.error('spec-verified failed:', e);
       return res.status(500).json({ error: e.message });
     }
   }
