@@ -86,6 +86,7 @@ function renderModelDeepDiveBody() {
     <div id="ratingBox"></div>
     <div id="offerBox"></div>
     <div id="priceTrendBox"></div>
+    <div id="specBox"></div>
 
     ${spec || phone.image_url ? `
     <div class="panel">
@@ -103,7 +104,7 @@ function renderModelDeepDiveBody() {
         </div>` : ''}
         ${spec ? `
         <div style="flex:1;">
-          <div class="panel-title">Full Specifications</div>
+          <div class="panel-title">Imported specifications <span style="font-weight:400; color:var(--text-faint); font-size:11px;">— not cross-verified (see "Verified Specifications" below)</span></div>
           <div class="grid-4">
             <div><label>RAM</label><div style="font-size:13px;">${(spec.ram_variants||[]).join(' / ')}</div></div>
             <div><label>Storage</label><div style="font-size:13px;">${(spec.storage_variants||[]).join(' / ')}</div></div>
@@ -276,6 +277,7 @@ function renderModelDeepDiveBody() {
   loadEcomRatings().then(() => renderRatingBox(phone.model_id));   // Amazon / Flipkart rating summary
   loadOffers().then(() => renderOfferBox(phone.model_id));         // card / bank offers + discount
   loadPriceTrend(phone.model_id);                                  // price trend chart
+  loadVerifiedSpecs(phone.model_id);                               // 2-source verified specifications
 }
 
 // ============================================================
@@ -701,4 +703,71 @@ function renderPriceTrend(modelId) {
     <div style="margin-top:6px;">${legend}</div>
     <div style="margin-top:6px; font-size:10px; color:var(--text-faint);">Amazon / Flipkart lines are daily snapshots and start from the day daily saving began. The grey line holds the best of the two prices, recorded on the days it changed. Dashed lines = price after the best bank-card offer. Hover a dot for the exact value.</div>
   </div>`;
+}
+
+
+// ============================================================
+// VERIFIED SPECIFICATIONS
+// A value is shown only when 2+ independent sources agree (GSMArena, Amazon, Flipkart, Gadgets360, 91mobiles, Beebom).
+// Otherwise the cell stays EMPTY ("—") and hovering tells why: which source says what, and when it was read.
+// Data: GET /api/comments?action=spec-verified&model_id=X  (computed on the server from table spec_sources)
+// ============================================================
+STATE.specVerified = STATE.specVerified || {};
+async function loadVerifiedSpecs(modelId) {
+  const box = document.getElementById('specBox');
+  if (box) box.innerHTML = '<div class="panel" style="margin-bottom:18px;"><div class="panel-title">✅ Verified Specifications</div><div style="color:var(--text-faint); font-size:12px;">Loading…</div></div>';
+  if (!STATE.specVerified[modelId]) {
+    try { STATE.specVerified[modelId] = await apiGet('/api/comments?action=spec-verified&model_id=' + encodeURIComponent(modelId)); }
+    catch (e) { if (box && STATE.selectedModelId === modelId) box.innerHTML = '<div class="panel" style="margin-bottom:18px;"><div class="panel-title">✅ Verified Specifications</div><div class="notice warn">Could not load: ' + escapeHtml(e.message) + '</div></div>'; return; }
+  }
+  renderVerifiedSpecs(modelId);
+}
+
+// Text shown on hover for one field
+function specTipText(v) {
+  const dt = s => s ? new Date(s).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+  const line = s => `${s.source}: ${s.shown} (read ${dt(s.fetched_at)})`;
+  if (v.status === 'verified') {
+    const agree = v.sources.filter(s => (v.agreeing || []).includes(s.source));
+    const other = v.sources.filter(s => (v.dissent || []).includes(s.source));
+    return '✓ Verified by ' + agree.map(s => s.source).join(' + ') + '\n' + agree.map(line).join('\n') + (other.length ? '\nDisagrees: ' + other.map(line).join('; ') : '');
+  }
+  if (v.status === 'conflict') return '✗ Sources disagree — not shown\n' + v.sources.map(line).join('\n');
+  if (v.status === 'single') return 'Only 1 source so far — not shown until a second source agrees\n' + v.sources.map(line).join('\n');
+  return 'No source has this yet';
+}
+
+function renderVerifiedSpecs(modelId) {
+  const box = document.getElementById('specBox'), d = STATE.specVerified[modelId];
+  if (!box || !d || STATE.selectedModelId !== modelId) return;
+  const groups = []; d.fields.forEach(f => { let g = groups.find(x => x.name === f.group); if (!g) groups.push(g = { name: f.group, fields: [] }); g.fields.push(f); });
+  const total = d.fields.length, ok = d.fields.filter(f => d.verified[f.key].status === 'verified').length;
+  const dt = s => new Date(s).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+  const cell = f => {
+    const v = d.verified[f.key], good = v.status === 'verified';
+    const tip = specTipText(v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/\n/g, '&#10;');
+    return `<div class="sv-cell" data-tip="${tip}">
+      <label>${escapeHtml(f.label)}</label>
+      <div style="font-size:13px; ${good ? '' : 'color:var(--text-faint);'}">${good ? '<span style="color:var(--pos); font-size:10px;">●</span> ' + escapeHtml(v.shown) : '—'}</div>
+    </div>`;
+  };
+  box.innerHTML = `
+    <style>
+      .sv-cell { position:relative; cursor:help; padding:4px 0; }
+      .sv-cell:hover::after { content:attr(data-tip); position:absolute; left:0; bottom:100%; z-index:50; width:max-content; max-width:340px; white-space:pre-line;
+        background:#1f2937; color:#fff; font-size:11px; line-height:1.45; padding:8px 10px; border-radius:6px; box-shadow:0 4px 14px rgba(0,0,0,.25); pointer-events:none; }
+    </style>
+    <div class="panel" style="margin-bottom:18px;">
+      <div class="panel-title">✅ Verified Specifications <span style="font-weight:400; color:var(--text-faint); font-size:11px;">— shown only when 2+ sources agree · hover a value for sources and date</span></div>
+      <div style="font-size:12px; margin-bottom:10px;">
+        <b>${ok} / ${total}</b> verified ·
+        Sources read: ${d.sources.length ? d.sources.map(s => `${escapeHtml(s.source)} (${dt(s.fetched_at)})`).join(', ') : '<span style="color:var(--text-faint);">none yet</span>'}
+        ${d.sources.length < 2 ? '<span style="color:var(--neg);"> · needs at least 2 sources before anything can be verified</span>' : ''}
+      </div>
+      ${groups.map(g => `
+        <div style="margin-bottom:12px;">
+          <div style="font-size:11px; font-weight:700; letter-spacing:.04em; text-transform:uppercase; color:var(--text-faint); margin-bottom:4px;">${escapeHtml(g.name)}</div>
+          <div style="display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:4px 16px;">${g.fields.map(cell).join('')}</div>
+        </div>`).join('')}
+    </div>`;
 }
