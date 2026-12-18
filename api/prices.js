@@ -4,10 +4,11 @@
 // POST /api/prices?action=ratings    — bulk ratings from Excel
 // GET  /api/prices?action=scrape     — auto-fetch prices from Amazon/Flipkart (batch of 5)
 // GET  /api/prices?action=scrape&force=true — re-fetch even if already done today
+// GET  /api/prices?action=history&model_id=X — price trend data for the dashboard (viewer login)
 // GET  /api/prices?action=dispatch-gh — (Vercel cron) start the daily GitHub Actions workflows
 
 const { getSupabaseClient } = require('../lib/supabase');
-const { requireAdmin } = require('../lib/auth');
+const { requireAdmin, requireViewer } = require('../lib/auth');
 
 // ---- E-com price scraping helpers ----------------------------------------
 
@@ -135,7 +136,7 @@ async function fetchPriceFromUrl(url, source) {
 module.exports = async (req, res) => {
   // scrape action supports GET (cron) and POST (manual); everything else is POST-only
   const action = req.query.action || 'update';
-  if (action === 'scrape' || action === 'dispatch-gh') {
+  if (action === 'scrape' || action === 'dispatch-gh' || action === 'history') {
     if (req.method !== 'GET' && req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
   } else {
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
@@ -189,6 +190,34 @@ module.exports = async (req, res) => {
     }
     const allOk = results.every(x => x.ok);
     return res.status(allOk ? 200 : 502).json({ success: allOk, results });
+  }
+
+  // ---- Price trend for one model (dashboard, viewer login) -------------------------
+  //  history : best-price change log (table price_history: one row each time the best price changed - oldest data)
+  //  daily   : price per platform per day (table price_daily: filled by the daily price job, from now on)
+  if (action === 'history') {
+    if (!requireViewer(req, res)) return;
+    const model_id = req.query.model_id;
+    if (!model_id) return res.status(400).json({ error: 'model_id required' });
+    try {
+      const supabase = getSupabaseClient();
+      const [h, d, m, o] = await Promise.all([
+        supabase.from('price_history').select('price, source, noted_date').eq('model_id', model_id).order('noted_date', { ascending: true }).limit(2000),
+        supabase.from('price_daily').select('source, price, captured_on').eq('model_id', model_id).order('captured_on', { ascending: true }).limit(2000),
+        supabase.from('models').select('launch_price_inr, launch_date').eq('model_id', model_id).single(),
+        supabase.from('ecom_offers').select('*').eq('model_id', model_id).order('captured_on', { ascending: true }).limit(1500),
+      ]);
+      // price_daily may not exist yet (SQL not run) -> just return an empty list for it
+      return res.status(200).json({
+        history: (h.data || []).map(r => ({ date: r.noted_date, price: Number(r.price), source: r.source })),
+        daily: d.error ? [] : (d.data || []).map(r => ({ date: r.captured_on, source: r.source, price: Number(r.price) })),
+        offers_history: o.error ? [] : (o.data || []),     // one row per platform per captured day (price, MRP, deal price, offers list)
+        launch_price: m.data ? m.data.launch_price_inr : null,
+        launch_date: m.data ? m.data.launch_date : null,
+      });
+    } catch (e) {
+      return res.status(500).json({ error: e.message });
+    }
   }
 
   if (!requireAdmin(req, res)) return;
@@ -520,6 +549,13 @@ module.exports = async (req, res) => {
         if (imageUrl && (!model.image_url || existingIsUntrusted)) updatePayload.image_url = imageUrl;
 
         await supabase.from('models').update(updatePayload).eq('model_id', model.model_id);
+
+        // Daily per-platform price snapshot (one row per model + platform + day) -> feeds the price trend chart.
+        // Errors are ignored on purpose (e.g. table not created yet): the price update above must never fail because of this.
+        const dailyRows = [];
+        if (amazonPrice)   dailyRows.push({ model_id: model.model_id, source: 'Amazon',   captured_on: today, price: amazonPrice });
+        if (flipkartPrice) dailyRows.push({ model_id: model.model_id, source: 'Flipkart', captured_on: today, price: flipkartPrice });
+        if (dailyRows.length) { try { await supabase.from('price_daily').upsert(dailyRows, { onConflict: 'model_id,source,captured_on' }); } catch (_) {} }
 
         // Record price history only on change (or first price)
         if (changed || !model.current_price_inr) {
