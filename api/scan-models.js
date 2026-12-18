@@ -926,17 +926,23 @@ function htmlToSpecText(html) {
 const SPEC_SOURCES = { gsmarena: 'GSMArena', gadgets360: 'Gadgets360', '91mobiles': '91mobiles', beebom: 'Beebom' };
 
 // GSMArena: find the phone's spec page from its name (quick search). Returns a URL or null.
-async function discoverGsmarenaUrl(name) {
+async function discoverGsmarenaUrl(name, debug) {
   const r = await fetchUrl('https://www.gsmarena.com/results.php3?sQuickSearch=yes&sName=' + encodeURIComponent(name));
+  if (debug) { debug.status = r.status; debug.bytes = (r.body || '').length; debug.head = (r.body || '').replace(/\s+/g, ' ').slice(0, 300); }
   if (r.status !== 200) throw new Error('GSMArena search returned HTTP ' + r.status);
   const items = [...r.body.matchAll(/<li><a href="([a-z0-9_]+-\d+\.php)">[\s\S]{0,500}?<strong><span>([\s\S]*?)<\/span><\/strong>/gi)]
     .map(m => ({ href: m[1], title: m[2].replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim() }));
+  if (debug) debug.titles = items.slice(0, 8).map(i => i.title);
   if (!items.length) return null;
-  const norm = t => t.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  // Normalise: lower-case, drop spaces/symbols. "5G" is dropped too because GSMArena titles often omit it
+  // ("Redmi Note 13 Pro 5G" is listed as "Xiaomi Redmi Note 13 Pro").
+  const norm = t => t.toLowerCase().replace(/\b5g\b/g, '').replace(/[^a-z0-9]+/g, '');
   const want = norm(name);
-  // exact name first; else a title that contains our name (brand prefix like "Xiaomi"), choosing the SHORTEST so "X8" does not pick "X8 Pro"
+  // 1) exact name; 2) title that contains our name (brand prefix like "Xiaomi"), shortest first so "X8" does not pick "X8 Pro";
+  // 3) our name contains the title (we have extra words) but only if the title is long enough to be specific
   const hit = items.find(i => norm(i.title) === want)
-    || items.filter(i => norm(i.title).includes(want)).sort((a, b) => norm(a.title).length - norm(b.title).length)[0];
+    || items.filter(i => norm(i.title).includes(want)).sort((a, b) => norm(a.title).length - norm(b.title).length)[0]
+    || items.filter(i => norm(i.title).length >= 6 && want.includes(norm(i.title))).sort((a, b) => norm(b.title).length - norm(a.title).length)[0];
   return hit ? 'https://www.gsmarena.com/' + hit.href : null;      // no loose "first result" guess: a wrong phone would poison the check
 }
 
@@ -976,7 +982,7 @@ module.exports = async (req, res) => {
   }
   if (action === 'spec-probe') {
     const q = req.query.q || 'Redmi A7 Pro';
-    try { const url = await discoverGsmarenaUrl(q); return res.status(200).json({ ok: true, query: q, gsmarena_url: url }); }
+    try { const dbg = {}; const url = await discoverGsmarenaUrl(q, dbg); return res.status(200).json({ ok: true, query: q, gsmarena_url: url, debug: dbg }); }
     catch (e) { return res.status(200).json({ ok: false, query: q, error: e.message }); }
   }
   if (action === 'spec-fetch') {
