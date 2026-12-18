@@ -84,6 +84,8 @@ function renderModelDeepDiveBody() {
     </div>
 
     <div id="ratingBox"></div>
+    <div id="offerBox"></div>
+    <div id="priceTrendBox"></div>
 
     ${spec || phone.image_url ? `
     <div class="panel">
@@ -272,6 +274,8 @@ function renderModelDeepDiveBody() {
   renderMarketingAssetsBox(phone.model_id);
   loadModelTexts(phone.model_id);          // comment texts are NOT in the main data load any more; fetch this model's now
   loadEcomRatings().then(() => renderRatingBox(phone.model_id));   // Amazon / Flipkart rating summary
+  loadOffers().then(() => renderOfferBox(phone.model_id));         // card / bank offers + discount
+  loadPriceTrend(phone.model_id);                                  // price trend chart
 }
 
 // ============================================================
@@ -516,4 +520,185 @@ function setSentTab(tab, modelId) {
     if (panel) panel.style.display = t === tab ? 'block' : 'none';
     if (btn) btn.classList.toggle('active', t === tab);
   });
+}
+
+
+// ============================================================
+// OFFERS & DISCOUNTS (Amazon + Flipkart): selling price, MRP, % off, bank/card offers, cashback, EMI, exchange
+// Data comes from the `ecom_offers` table (filled by the daily review collector), latest row per model + source.
+// ============================================================
+async function loadOffers() {
+  if (STATE.ecomOffers) return;
+  try {
+    const r = await apiGet('/api/comments?action=ecom-offers');
+    STATE.ecomOffers = r.offers || [];
+  } catch (e) { STATE.ecomOffers = []; console.warn('offers not loaded:', e.message); }
+}
+const inr = n => '₹' + Math.round(n).toLocaleString('en-IN');
+const OFFER_COLORS = { 'Bank Offer': '#2874f0', 'Cashback': '#1a9e6e', 'Special Price': '#e8870e', 'No Cost EMI': '#7a4fd0', 'No cost EMI': '#7a4fd0', 'EMI Offer': '#7a4fd0', 'Exchange': '#c2410c', 'Exchange Offer': '#c2410c', 'Partner Offer': '#6b7a99', 'Coupon': '#d94040', 'Instant Discount': '#2874f0' };
+
+function offerCardHtml(source, row) {
+  const head = `<div style="font-weight:700; margin-bottom:6px;">${source}</div>`;
+  if (!row) return `<div style="border:1px solid var(--border); border-radius:8px; padding:12px 14px;">${head}<div style="color:var(--text-faint); font-size:12px;">Not captured yet (the daily collector captures offers together with reviews).</div></div>`;
+  const offers = Array.isArray(row.offers) ? row.offers : [];
+  return `<div style="border:1px solid var(--border); border-radius:8px; padding:12px 14px;">
+    ${head}
+    <div style="display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:8px;">
+      <span style="font-size:22px; font-weight:700;">${row.price ? inr(row.price) : '–'}</span>
+      ${row.mrp ? `<span style="color:var(--text-faint); text-decoration:line-through;">${inr(row.mrp)}</span>` : ''}
+      ${row.discount_pct ? `<span class="badge pos">${Math.round(row.discount_pct)}% off</span>` : ''}
+    </div>
+    ${row.deal_price && row.price && row.deal_price < row.price ? `<div style="margin:-2px 0 8px; font-size:13px;">With best bank offer: <b style="color:var(--pos);">${inr(row.deal_price)}</b> <span style="color:var(--text-faint);">(–${inr(row.price - row.deal_price)})</span></div>` : (row.deal_price ? `<div style="margin:-2px 0 8px; font-size:13px;">With best bank offer: <b>${inr(row.deal_price)}</b></div>` : '')}
+    ${offers.length ? offers.map(o => `
+      <div style="display:flex; gap:8px; margin:5px 0; font-size:12px; line-height:1.4;">
+        <span style="flex:0 0 auto; align-self:flex-start; color:#fff; background:${OFFER_COLORS[o.type] || '#6b7a99'}; border-radius:4px; padding:1px 6px; font-size:10px; white-space:nowrap;">${escapeHtml(o.type)}</span>
+        <span>${escapeHtml(o.text)}</span>
+      </div>`).join('') : '<div style="color:var(--text-faint); font-size:12px;">No offers listed on the page that day.</div>'}
+    <div style="margin-top:8px; font-size:10px; color:var(--text-faint);">Captured ${row.captured_on || ''} · offers change often — check the platform before quoting</div>
+  </div>`;
+}
+
+function renderOfferBox(modelId) {
+  const box = document.getElementById('offerBox');
+  if (!box || STATE.selectedModelId !== modelId) return;
+  const rows = (STATE.ecomOffers || []).filter(r => String(r.model_id) === String(modelId));
+  box.innerHTML = `
+    <div class="panel" style="margin-bottom:18px;">
+      <div class="panel-title">🏷️ Offers &amp; Discounts <span style="font-weight:400; color:var(--text-faint); font-size:11px;">— price, MRP and card/bank offers as seen on the product page</span></div>
+      <div class="grid-4" style="grid-template-columns:repeat(2, minmax(0, 1fr));">
+        ${offerCardHtml('Flipkart', rows.find(r => r.source === 'Flipkart'))}
+        ${offerCardHtml('Amazon', rows.find(r => r.source === 'Amazon'))}
+      </div>
+      ${offerHistoryHtml(modelId)}
+    </div>`;
+}
+
+// "Offer history": every captured day, newest first, with what changed since the previous capture of the same platform.
+function offerHistoryHtml(modelId) {
+  const d = STATE.priceTrend && STATE.priceTrend[modelId];
+  const rows = d && d.offers_history ? d.offers_history : [];
+  if (rows.length < 1) return '';
+  const key = o => (o.type + '|' + o.text).toLowerCase();
+  const lastBySource = {}, lines = [];
+  rows.forEach(r => {                                                      // oldest -> newest, so "previous" is known
+    const prev = lastBySource[r.source], cur = Array.isArray(r.offers) ? r.offers : [];
+    let changes = '';
+    if (prev) {
+      const pk = new Set(prev.map(key)), ck = new Set(cur.map(key));
+      const added = cur.filter(o => !pk.has(key(o))), gone = prev.filter(o => !ck.has(key(o)));
+      changes = [...added.slice(0, 3).map(o => `<span style="color:var(--pos);">+ ${escapeHtml(o.text.slice(0, 70))}</span>`),
+                 ...gone.slice(0, 3).map(o => `<span style="color:var(--neg);">– ${escapeHtml(o.text.slice(0, 70))}</span>`)].join('<br>') + ((added.length > 3 || gone.length > 3) ? '<br>…' : '');
+    } else changes = `<span style="color:var(--text-faint);">first capture</span>`;
+    lastBySource[r.source] = cur;
+    lines.push({ r, cur, changes });
+  });
+  lines.reverse();
+  return `<details style="margin-top:12px;"><summary style="cursor:pointer; font-size:12px;">📅 Offer history (${rows.length} captures) — price, deal price and what changed</summary>
+    <div class="table-wrap" style="margin-top:8px;"><table>
+      <thead><tr><th>Date</th><th>Platform</th><th>Price</th><th>MRP</th><th>With bank offer</th><th>Offers</th><th>Changes since previous</th></tr></thead>
+      <tbody>${lines.slice(0, 60).map(({ r, cur, changes }) => `<tr>
+        <td>${r.captured_on}</td><td>${r.source}</td>
+        <td class="num">${r.price ? inr(r.price) : '–'}</td><td class="num">${r.mrp ? inr(r.mrp) : '–'}</td>
+        <td class="num">${r.deal_price ? inr(r.deal_price) : '–'}</td><td class="num">${cur.length}</td>
+        <td style="white-space:normal; font-size:11px;">${changes}</td></tr>`).join('')}</tbody>
+    </table></div></details>`;
+}
+
+// ============================================================
+// PRICE TREND: line chart (plain SVG, no library) from /api/prices?action=history
+//   Amazon / Flipkart lines = daily snapshots (start when the daily price job began saving them)
+//   Grey step line = best price of the two, recorded whenever it changed (older history)
+//   Dashed line = launch price
+// ============================================================
+// STATE.priceTrend[modelId] = fetched history (cache), STATE.priceRange = '3' | '6' | '12' | 'all' (months) - both created lazily below
+
+async function loadPriceTrend(modelId) {
+  const box = document.getElementById('priceTrendBox');
+  if (box) box.innerHTML = '<div class="panel" style="margin-bottom:18px;"><div class="panel-title">📈 Price Trend</div><div style="color:var(--text-faint); font-size:12px;">Loading…</div></div>';
+  STATE.priceTrend = STATE.priceTrend || {};
+  if (!STATE.priceTrend[modelId]) {
+    try { STATE.priceTrend[modelId] = await apiGet('/api/prices?action=history&model_id=' + encodeURIComponent(modelId)); }
+    catch (e) { if (box && STATE.selectedModelId === modelId) box.innerHTML = '<div class="panel" style="margin-bottom:18px;"><div class="panel-title">📈 Price Trend</div><div class="notice warn">Could not load price history: ' + escapeHtml(e.message) + '</div></div>'; return; }
+  }
+  renderPriceTrend(modelId);
+  renderOfferBox(modelId);                       // adds the offer-history section now that the data is here
+}
+
+function setPriceRange(r) { STATE.priceRange = r; if (STATE.selectedModelId) renderPriceTrend(STATE.selectedModelId); }
+
+function renderPriceTrend(modelId) {
+  const box = document.getElementById('priceTrendBox');
+  const d = STATE.priceTrend[modelId];
+  if (!box || !d || STATE.selectedModelId !== modelId) return;
+  const DAY = 86400000, t = s => new Date(s + 'T00:00:00').getTime();
+  const range = STATE.priceRange || '12';
+  const cutoff = range === 'all' ? 0 : Date.now() - Number(range) * 30.4 * DAY;
+  const keep = p => p.price > 0 && t(p.date) >= cutoff;
+  const best = (d.history || []).filter(keep).map(p => ({ x: t(p.date), y: p.price, d: p.date, tip: 'Best price (' + (p.source || '') + ')' }));
+  // per-platform daily price: the daily price job (price_daily) + the price the collector read on the product page (ecom_offers).
+  // If both exist for the same day the price job's value is used.
+  const dailyOf = src => {
+    const m = {};
+    (d.offers_history || []).filter(o => o.source === src && o.price).forEach(o => { m[o.captured_on] = Number(o.price); });
+    (d.daily || []).filter(p => p.source === src).forEach(p => { m[p.date] = p.price; });
+    return Object.keys(m).sort().map(dt => ({ date: dt, price: m[dt] })).filter(keep).map(p => ({ x: t(p.date), y: p.price, d: p.date, tip: src }));
+  };
+  const am = dailyOf('Amazon'), fk = dailyOf('Flipkart');
+  // "deal price" = price after the best bank-card offer (from the collector)
+  const dealOf = src => (d.offers_history || []).filter(o => o.source === src && o.deal_price && keep({ price: 1, date: o.captured_on }))
+    .map(o => ({ x: t(o.captured_on), y: Number(o.deal_price), d: o.captured_on, tip: src + ' with best bank offer' }));
+  const amDeal = dealOf('Amazon'), fkDeal = dealOf('Flipkart');
+  const all = [...best, ...am, ...fk, ...amDeal, ...fkDeal];
+  const listing = [...best, ...am, ...fk];            // stats use real listing prices only (not offer prices)
+  const rangeBtns = [['3', '3M'], ['6', '6M'], ['12', '12M'], ['all', 'All']].map(([v, l]) =>
+    `<button onclick="setPriceRange('${v}')" style="padding:3px 10px; ${range === v ? 'background:var(--accent); color:#fff; border-color:var(--accent);' : ''}">${l}</button>`).join(' ');
+  const head = `<div class="panel-title" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+      <span>📈 Price Trend <span style="font-weight:400; color:var(--text-faint); font-size:11px;">— Amazon vs Flipkart over time</span></span><span>${rangeBtns}</span></div>`;
+  if (!all.length) { box.innerHTML = `<div class="panel" style="margin-bottom:18px;">${head}<div class="empty-state"><div class="title">No price history in this period</div></div></div>`; return; }
+
+  // ---- scales ----
+  const W = 860, H = 280, L = 62, R = 16, T = 14, B = 34;
+  const launch = d.launch_price ? Number(d.launch_price) : null;
+  const ys = all.map(p => p.y).concat(launch ? [launch] : []);
+  let y0 = Math.min(...ys), y1 = Math.max(...ys); const pad = Math.max((y1 - y0) * 0.1, y1 * 0.02); y0 -= pad; y1 += pad;
+  let x0 = Math.min(...all.map(p => p.x)), x1 = Math.max(...all.map(p => p.x), Date.now());
+  if (x1 === x0) x1 = x0 + DAY;
+  const X = x => L + (x - x0) / (x1 - x0) * (W - L - R), Y = y => T + (1 - (y - y0) / (y1 - y0)) * (H - T - B);
+  // ---- axes ----
+  let grid = '';
+  for (let i = 0; i <= 4; i++) { const v = y0 + (y1 - y0) * i / 4; grid += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--border)" stroke-width="1"/><text x="${L - 8}" y="${Y(v) + 4}" text-anchor="end" font-size="10" fill="var(--text-faint)">${inr(v)}</text>`; }
+  for (let i = 0; i <= 4; i++) { const xv = x0 + (x1 - x0) * i / 4; grid += `<text x="${X(xv)}" y="${H - 10}" text-anchor="middle" font-size="10" fill="var(--text-faint)">${new Date(xv).toLocaleDateString('en-IN', { month: 'short', year: '2-digit' })}</text>`; }
+  // ---- series ----
+  const step = pts => { let out = ''; pts.forEach((p, i) => { out += (i ? `H${X(p.x)}V${Y(p.y)}` : `M${X(p.x)},${Y(p.y)}`); }); return out + (pts.length ? `H${X(x1)}` : ''); };   // step line: price holds until it changes
+  const line = pts => pts.map((p, i) => (i ? 'L' : 'M') + X(p.x) + ',' + Y(p.y)).join('');
+  const dots = (pts, c) => pts.map(p => `<circle cx="${X(p.x)}" cy="${Y(p.y)}" r="3" fill="${c}"><title>${p.tip}: ${inr(p.y)} on ${p.d}</title></circle>`).join('');
+  const C = { am: '#e8870e', fk: '#2874f0', best: '#6b7a99' };
+  const svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%; height:auto; max-height:320px;">
+    ${grid}
+    ${launch ? `<line x1="${L}" x2="${W - R}" y1="${Y(launch)}" y2="${Y(launch)}" stroke="var(--text-faint)" stroke-dasharray="5 4"/><text x="${W - R}" y="${Y(launch) - 4}" text-anchor="end" font-size="10" fill="var(--text-faint)">Launch ${inr(launch)}</text>` : ''}
+    ${best.length ? `<path d="${step(best)}" fill="none" stroke="${C.best}" stroke-width="2"/>${dots(best, C.best)}` : ''}
+    ${am.length ? `<path d="${line(am)}" fill="none" stroke="${C.am}" stroke-width="2"/>${dots(am, C.am)}` : ''}
+    ${fk.length ? `<path d="${line(fk)}" fill="none" stroke="${C.fk}" stroke-width="2"/>${dots(fk, C.fk)}` : ''}
+    ${amDeal.length ? `<path d="${line(amDeal)}" fill="none" stroke="${C.am}" stroke-width="2" stroke-dasharray="4 3"/>${dots(amDeal, C.am)}` : ''}
+    ${fkDeal.length ? `<path d="${line(fkDeal)}" fill="none" stroke="${C.fk}" stroke-width="2" stroke-dasharray="4 3"/>${dots(fkDeal, C.fk)}` : ''}
+  </svg>`;
+  // ---- quick stats over the visible period ----
+  const S = listing.length ? listing : all;
+  const lo = S.reduce((a, b) => (b.y < a.y ? b : a)), hi = S.reduce((a, b) => (b.y > a.y ? b : a));
+  const latest = S.reduce((a, b) => (b.x >= a.x ? b : a));
+  const first = S.reduce((a, b) => (b.x < a.x ? b : a));
+  const chg = latest.y - first.y;
+  const stat = (l, v, sub) => `<div class="kpi"><div class="kpi-label">${l}</div><div class="kpi-value" style="font-size:18px;">${v}</div><div class="kpi-sub">${sub || ''}</div></div>`;
+  const legend = [[best.length, C.best, 'Best price (when changed)'], [am.length, C.am, 'Amazon (daily)'], [fk.length, C.fk, 'Flipkart (daily)'], [amDeal.length, C.am, 'Amazon with bank offer (dashed)'], [fkDeal.length, C.fk, 'Flipkart with bank offer (dashed)']].filter(x => x[0])
+    .map(x => `<span style="margin-right:14px; font-size:11px;"><span style="display:inline-block; width:10px; height:10px; background:${x[1]}; border-radius:50%; margin-right:4px;"></span>${x[2]}</span>`).join('');
+  box.innerHTML = `<div class="panel" style="margin-bottom:18px;">${head}
+    <div class="grid-3" style="margin-bottom:10px;">
+      ${stat('Lowest', inr(lo.y), lo.tip + ' · ' + lo.d)}
+      ${stat('Highest', inr(hi.y), hi.tip + ' · ' + hi.d)}
+      ${stat('Change in period', (chg < 0 ? '–' : '+') + inr(Math.abs(chg)), first.d + ' → ' + latest.d)}
+    </div>
+    ${svg}
+    <div style="margin-top:6px;">${legend}</div>
+    <div style="margin-top:6px; font-size:10px; color:var(--text-faint);">Amazon / Flipkart lines are daily snapshots and start from the day daily saving began. The grey line holds the best of the two prices, recorded on the days it changed. Dashed lines = price after the best bank-card offer. Hover a dot for the exact value.</div>
+  </div>`;
 }
