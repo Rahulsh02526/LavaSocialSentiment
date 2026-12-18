@@ -15,6 +15,8 @@
 //
 // 4) POST /api/comments?action=ecom-rating   (collector)  Body: { model_id, source, rating_avg, rating_count, review_count, stars:{1..5} }
 //    → saves today's Amazon/Flipkart rating summary into `ecom_ratings` (one row per model+source+day).
+// 6) POST /api/comments?action=ecom-offer    (collector)  Body: { model_id, source, price, mrp, discount_pct, offers:[{type,text}] }
+// 7) GET  /api/comments?action=ecom-offers    (dashboard, viewer login) → latest offers row per model+source.
 // 5) GET  /api/comments?action=ecom-ratings   (dashboard, viewer login) → latest rating row per model+source.
 //
 // Auth for (2), (3) and (4): EITHER the admin token (x-auth-token) OR "Authorization: Bearer <SCRAPER_TOKEN>"
@@ -186,6 +188,58 @@ module.exports = async (req, res) => {
       return res.status(200).json({ ratings: Object.values(latest) });
     } catch (e) {
       console.error('ecom-ratings failed:', e);
+      return res.status(500).json({ error: e.message });
+    }
+  }
+
+  // ── (6) Collector: today's price / MRP / discount and the list of bank-card + other offers ──
+  if (action === 'ecom-offer') {
+    if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+    if (!allowScraperOrAdmin(req, res)) return;
+    const { model_id, source, price, mrp, discount_pct, deal_price, offers } = req.body || {};
+    if (!model_id || !['Amazon', 'Flipkart'].includes(source)) {
+      return res.status(400).json({ error: 'Body must include model_id and source (Amazon|Flipkart).' });
+    }
+    const num = v => (v !== null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null);
+    // keep only well-formed offers, trimmed, max 20
+    const cleanOffers = (Array.isArray(offers) ? offers : [])
+      .map(o => ({ type: String((o && o.type) || 'Offer').slice(0, 40), text: String((o && o.text) || '').trim().slice(0, 400) }))
+      .filter(o => o.text.length >= 8).slice(0, 20);
+    try {
+      const supabase = getSupabaseClient();
+      const row = {
+        model_id, source,
+        captured_on: new Date().toISOString().slice(0, 10),
+        price: num(price), mrp: num(mrp), deal_price: num(deal_price),
+        discount_pct: num(discount_pct) !== null && num(discount_pct) >= 0 && num(discount_pct) <= 90 ? num(discount_pct) : null,
+        offers: cleanOffers,
+      };
+      let { error } = await supabase.from('ecom_offers').upsert(row, { onConflict: 'model_id,source,captured_on' });
+      if (error && /deal_price/i.test(error.message)) {            // column not added yet -> save without it
+        const { deal_price: _skip, ...plain } = row;
+        ({ error } = await supabase.from('ecom_offers').upsert(plain, { onConflict: 'model_id,source,captured_on' }));
+      }
+      if (error) throw new Error(error.message);
+      return res.status(200).json({ saved: true, offers: cleanOffers.length });
+    } catch (e) {
+      console.error('ecom-offer failed:', e);
+      return res.status(500).json({ error: e.message });
+    }
+  }
+
+  // ── (7) Dashboard read: latest offers row per model + source ──
+  if (action === 'ecom-offers') {
+    if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    if (!requireViewer(req, res)) return;
+    try {
+      const supabase = getSupabaseClient();
+      const { data, error } = await supabase.from('ecom_offers').select('*').order('captured_on', { ascending: false }).limit(5000);
+      if (error) throw new Error(error.message);
+      const latest = {};
+      for (const r of data || []) { const k = r.model_id + '|' + r.source; if (!latest[k]) latest[k] = r; }
+      return res.status(200).json({ offers: Object.values(latest) });
+    } catch (e) {
+      console.error('ecom-offers failed:', e);
       return res.status(500).json({ error: e.message });
     }
   }
