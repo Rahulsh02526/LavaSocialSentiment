@@ -11,6 +11,7 @@
 const { getSupabaseClient } = require('../lib/supabase');
 const { requireAdmin, requireViewer } = require('../lib/auth');
 const https = require('https');
+const specs = require('../lib/specs');         // verified-specs logic (field list, Claude extraction, 2-source rule)
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -910,6 +911,35 @@ async function approveModel(supabase, pendingId, approvedUsps, overrides = {}) {
   return { model_id: nextId, model: p.model_name };
 }
 
+
+// ─── VERIFIED SPECS: server-side sources (GSMArena now; Gadgets360 / 91mobiles / Beebom by link) ───────────
+// Page -> plain text lines (table cells joined as "label : value"), so Claude can read a spec sheet cheaply.
+function htmlToSpecText(html) {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<\/(td|th)>\s*<(td|th)/gi, ' : <$2')
+    .replace(/<\/(tr|p|div|li|h\d|table|section|dt|dd)>/gi, '\n').replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&deg;/g, '°')
+    .replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{2,}/g, '\n').trim();
+}
+const SPEC_SOURCES = { gsmarena: 'GSMArena', gadgets360: 'Gadgets360', '91mobiles': '91mobiles', beebom: 'Beebom' };
+
+// GSMArena: find the phone's spec page from its name (quick search). Returns a URL or null.
+async function discoverGsmarenaUrl(name) {
+  const r = await fetchUrl('https://www.gsmarena.com/results.php3?sQuickSearch=yes&sName=' + encodeURIComponent(name));
+  if (r.status !== 200) throw new Error('GSMArena search returned HTTP ' + r.status);
+  const items = [...r.body.matchAll(/<li><a href="([a-z0-9_]+-\d+\.php)">[\s\S]{0,500}?<strong><span>([\s\S]*?)<\/span><\/strong>/gi)]
+    .map(m => ({ href: m[1], title: m[2].replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim() }));
+  if (!items.length) return null;
+  const norm = t => t.toLowerCase().replace(/[^a-z0-9]+/g, '');
+  const want = norm(name);
+  // exact name first; else a title that contains our name (brand prefix like "Xiaomi"), choosing the SHORTEST so "X8" does not pick "X8 Pro"
+  const hit = items.find(i => norm(i.title) === want)
+    || items.filter(i => norm(i.title).includes(want)).sort((a, b) => norm(a.title).length - norm(b.title).length)[0];
+  return hit ? 'https://www.gsmarena.com/' + hit.href : null;      // no loose "first result" guess: a wrong phone would poison the check
+}
+
 // ─── Main handler ────────────────────────────────────────────────────────────
 
 module.exports = async (req, res) => {
@@ -929,6 +959,57 @@ module.exports = async (req, res) => {
 
   // All other actions require admin
   if (!requireAdmin(req, res)) return;
+
+  // ── VERIFIED SPECS ──────────────────────────────────────────────────────────
+  // POST ?action=spec-fetch    body { model_id, source:'gsmarena'|'gadgets360'|'91mobiles'|'beebom', url? }
+  //      reads ONE spec page, Claude extracts the fields, saved in spec_sources. GSMArena link is found automatically.
+  // POST ?action=spec-set-url  body { model_id, source, url }   saves a link for a model (used by Gadgets360 / 91mobiles / Beebom)
+  // GET  ?action=spec-probe&q=Redmi A7 Pro   tries GSMArena search from the server and says if it is reachable
+  if (action === 'spec-set-url') {
+    const { model_id, source, url } = req.body || {};
+    if (!model_id || !SPEC_SOURCES[source] || !/^https?:\/\//.test(url || '')) return res.status(400).json({ error: 'model_id, source and a full url are required' });
+    const { data: m } = await supabase.from('models').select('spec_urls').eq('model_id', model_id).single();
+    const spec_urls = Object.assign({}, (m && m.spec_urls) || {}, { [source]: url });
+    const { error } = await supabase.from('models').update({ spec_urls }).eq('model_id', model_id);
+    if (error) return res.status(500).json({ error: error.message });
+    return res.status(200).json({ ok: true });
+  }
+  if (action === 'spec-probe') {
+    const q = req.query.q || 'Redmi A7 Pro';
+    try { const url = await discoverGsmarenaUrl(q); return res.status(200).json({ ok: true, query: q, gsmarena_url: url }); }
+    catch (e) { return res.status(200).json({ ok: false, query: q, error: e.message }); }
+  }
+  if (action === 'spec-fetch') {
+    const { model_id, source } = req.body || {};
+    if (!model_id || !SPEC_SOURCES[source]) return res.status(400).json({ error: 'model_id and source (gsmarena|gadgets360|91mobiles|beebom) required' });
+    try {
+      const { data: m, error: me } = await supabase.from('models').select('model, spec_urls').eq('model_id', model_id).single();
+      if (me || !m) throw new Error('model not found');
+      if (!req.body.force) {                       // already read from this source? skip (specs do not change daily); force:true reads again
+        const { data: have } = await supabase.from('spec_sources').select('model_id').eq('model_id', model_id).eq('source', SPEC_SOURCES[source]).maybeSingle();
+        if (have) return res.status(200).json({ ok: true, skipped: true, reason: 'already have ' + SPEC_SOURCES[source] });
+      }
+      let url = (req.body.url) || (m.spec_urls && m.spec_urls[source]) || null;
+      if (!url && source === 'gsmarena') {
+        url = await discoverGsmarenaUrl(m.model);
+        if (!url) return res.status(200).json({ ok: false, skipped: true, reason: 'GSMArena has no exact match for "' + m.model + '" (set the link with spec-set-url)' });
+        await supabase.from('models').update({ spec_urls: Object.assign({}, m.spec_urls || {}, { gsmarena: url }) }).eq('model_id', model_id);
+      }
+      if (!url) return res.status(200).json({ ok: false, skipped: true, reason: 'no link saved for ' + source + ' (use spec-set-url)' });
+      const r = await fetchUrl(url);
+      if (r.status !== 200) throw new Error('page returned HTTP ' + r.status);
+      let html = r.body;
+      const sl = html.indexOf('id="specs-list"'); if (source === 'gsmarena' && sl > 0) html = html.slice(sl);   // only the spec tables
+      const text = htmlToSpecText(html);
+      const fields = await specs.extractSpecs(text, { modelName: m.model, source: SPEC_SOURCES[source] });
+      const { error } = await supabase.from('spec_sources').upsert(
+        { model_id, source: SPEC_SOURCES[source], url, fields, fetched_at: new Date().toISOString() }, { onConflict: 'model_id,source' });
+      if (error) throw new Error(error.message);
+      return res.status(200).json({ ok: true, model: m.model, url, fields_found: Object.keys(fields).length });
+    } catch (e) {
+      return res.status(200).json({ ok: false, error: e.message });      // 200 so a bulk loop keeps going; the error is in the body
+    }
+  }
 
   // Debug action — returns raw HTML snippet to diagnose GSMArena parsing issues
   // GET /api/scan-models?action=debug  (admin only)
