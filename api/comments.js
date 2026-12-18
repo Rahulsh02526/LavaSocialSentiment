@@ -51,7 +51,7 @@ function allowScraperOrAdmin(req, res) {
 
 // CORS: lets the browser-only collector script (running inside an amazon.in / flipkart.com tab)
 // talk to the two ecom-* actions. ONLY those sites are allowed, and every call still needs the token.
-const ALLOWED_ORIGINS = ['https://www.amazon.in', 'https://amazon.in', 'https://www.flipkart.com', 'https://flipkart.com'];
+const ALLOWED_ORIGINS = ['https://www.amazon.in', 'https://amazon.in', 'https://www.flipkart.com', 'https://flipkart.com', 'https://www.gsmarena.com', 'https://gsmarena.com'];
 function applyCors(req, res) {
   const origin = req.headers.origin;
   if (origin && ALLOWED_ORIGINS.includes(origin)) {
@@ -104,13 +104,14 @@ module.exports = async (req, res) => {
       // Which models already have specs saved from Amazon / Flipkart (specs do not change daily -> collector reads them once)
       const haveSpec = {};
       try {
-        const { data: sp } = await supabase.from('spec_sources').select('model_id, source').in('source', ['Amazon', 'Flipkart']);
+        const { data: sp } = await supabase.from('spec_sources').select('model_id, source').in('source', ['Amazon', 'Flipkart', 'GSMArena']);
         (sp || []).forEach(r => { haveSpec[r.model_id + '|' + r.source] = true; });
       } catch (_) { /* table not created yet */ }
       const targets = open.map(m => ({
         ...m,
         have_spec_amazon: !!haveSpec[m.model_id + '|Amazon'],
         have_spec_flipkart: !!haveSpec[m.model_id + '|Flipkart'],
+        have_spec_gsmarena: !!haveSpec[m.model_id + '|GSMArena'],
         have_amazon: (have[m.model_id] || {}).Amazon || 0,
         have_flipkart: (have[m.model_id] || {}).Flipkart || 0,
       }));
@@ -261,8 +262,8 @@ module.exports = async (req, res) => {
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
     if (!allowScraperOrAdmin(req, res)) return;
     const { model_id, source, url, text } = req.body || {};
-    if (!model_id || !['Amazon', 'Flipkart'].includes(source) || !text) {
-      return res.status(400).json({ error: 'Body must include model_id, source (Amazon|Flipkart) and text.' });
+    if (!model_id || !['Amazon', 'Flipkart', 'GSMArena'].includes(source) || !text) {
+      return res.status(400).json({ error: 'Body must include model_id, source (Amazon|Flipkart|GSMArena) and text.' });
     }
     try {
       const supabase = getSupabaseClient();
