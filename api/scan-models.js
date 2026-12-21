@@ -923,6 +923,25 @@ function htmlToSpecText(html) {
     .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&deg;/g, '°')
     .replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{2,}/g, '\n').trim();
 }
+
+// Beebom detail page -> text for Claude. Visible text PLUS the JSON-LD "Product" properties and the meta description
+// (htmlToSpecText throws script blocks away, and Beebom keeps part of its spec data there).
+function beebomSpecText(html) {
+  const extra = [];
+  for (const m of html.matchAll(/<script[^>]*application\/ld\+json[^>]*>([\s\S]*?)<\/script>/g)) {
+    try {
+      const j = JSON.parse(m[1]);
+      for (const n of (Array.isArray(j) ? j : (j['@graph'] || [j]))) {
+        if (n['@type'] === 'Product') {
+          if (n.name) extra.push('Product: ' + n.name);
+          for (const ap of n.additionalProperty || []) if (ap && ap.name) extra.push(String(ap.name) + ': ' + String(ap.value));
+        }
+      }
+    } catch (_) { /* skip bad block */ }
+  }
+  const meta = [...html.matchAll(/<meta[^>]+(?:name|property)=["'](?:description|og:description)["'][^>]*>/gi)].map(m => (m[0].match(/content=["']([^"']*)["']/i) || [])[1] || '').join(' ');
+  return (extra.join('\n') + '\n' + meta + '\n' + htmlToSpecText(html)).slice(0, 24000);
+}
 const SPEC_SOURCES = { gsmarena: 'GSMArena', gadgets360: 'Gadgets360', '91mobiles': '91mobiles', beebom: 'Beebom' };
 
 // GSMArena: find the phone's spec page from its name (quick search). Returns a URL or null.
@@ -985,6 +1004,37 @@ module.exports = async (req, res) => {
     try { const dbg = {}; const url = await discoverGsmarenaUrl(q, dbg); return res.status(200).json({ ok: true, query: q, gsmarena_url: url, debug: dbg }); }
     catch (e) { return res.status(200).json({ ok: false, query: q, error: e.message }); }
   }
+
+  // POST ?action=spec-beebom-links   body { from: 1, to: 10 }
+  // Beebom has no search we can use, so we read its list pages (newest phones first, ~20 per page) and save the detail-page
+  // link of every model of ours that appears there (models.spec_urls.beebom). Run it for page ranges 1-10, 11-20, 21-30 ...
+  // until "pages_empty" is true. Only exact name matches (or the shortest title that contains our name) are linked.
+  if (action === 'spec-beebom-links') {
+    const from = Math.max(1, parseInt((req.body || {}).from, 10) || 1), to = Math.min(from + 14, parseInt((req.body || {}).to, 10) || from + 9);
+    const log = [], phones = []; let emptyPages = 0, scanned = 0;
+    for (let page = from; page <= to; page++) {
+      try {
+        const { status, body } = await fetchUrl(`${BEEBOM_BASE}/latest-mobile-phones${page > 1 ? '?page=' + page : ''}`);
+        scanned++;
+        const list = status === 200 ? parseBeebomList(body, log) : [];
+        if (!list.length) { emptyPages++; if (emptyPages >= 2) break; continue; }
+        phones.push(...list);
+      } catch (e) { log.push('page ' + page + ': ' + e.message); }
+    }
+    const { data: models } = await supabase.from('models').select('model_id, model, spec_urls');
+    const norm = t => String(t || '').toLowerCase().replace(/\b5g\b/g, '').replace(/[^a-z0-9]+/g, '');
+    let linked = 0; const linkedNames = [];
+    for (const m of models || []) {
+      if (m.spec_urls && m.spec_urls.beebom) continue;
+      const want = norm(m.model); if (want.length < 4) continue;
+      const hit = phones.find(ph => norm(ph.name) === want)
+        || phones.filter(ph => norm(ph.name).includes(want)).sort((a, b) => norm(a.name).length - norm(b.name).length)[0];
+      if (!hit) continue;
+      const { error } = await supabase.from('models').update({ spec_urls: Object.assign({}, m.spec_urls || {}, { beebom: hit.url }) }).eq('model_id', m.model_id);
+      if (!error) { linked++; linkedNames.push(m.model + ' -> ' + hit.name); }
+    }
+    return res.status(200).json({ ok: true, pages_scanned: scanned, phones_seen: phones.length, linked, linked_names: linkedNames, pages_empty: emptyPages >= 2, next_from: to + 1, log: log.slice(0, 5) });
+  }
   if (action === 'spec-fetch') {
     const { model_id, source } = req.body || {};
     if (!model_id || !SPEC_SOURCES[source]) return res.status(400).json({ error: 'model_id and source (gsmarena|gadgets360|91mobiles|beebom) required' });
@@ -1006,7 +1056,7 @@ module.exports = async (req, res) => {
       if (r.status !== 200) throw new Error('page returned HTTP ' + r.status);
       let html = r.body;
       const sl = html.indexOf('id="specs-list"'); if (source === 'gsmarena' && sl > 0) html = html.slice(sl);   // only the spec tables
-      const text = htmlToSpecText(html);
+      const text = source === 'beebom' ? beebomSpecText(html) : htmlToSpecText(html);
       const fields = await specs.extractSpecs(text, { modelName: m.model, source: SPEC_SOURCES[source] });
       const { error } = await supabase.from('spec_sources').upsert(
         { model_id, source: SPEC_SOURCES[source], url, fields, fetched_at: new Date().toISOString() }, { onConflict: 'model_id,source' });
