@@ -960,8 +960,7 @@ async function discoverGsmarenaUrl(name, debug) {
   // 1) exact name; 2) title that contains our name (brand prefix like "Xiaomi"), shortest first so "X8" does not pick "X8 Pro";
   // 3) our name contains the title (we have extra words) but only if the title is long enough to be specific
   const hit = items.find(i => norm(i.title) === want)
-    || items.filter(i => norm(i.title).includes(want)).sort((a, b) => norm(a.title).length - norm(b.title).length)[0]
-    || items.filter(i => norm(i.title).length >= 6 && want.includes(norm(i.title))).sort((a, b) => norm(b.title).length - norm(a.title).length)[0];
+    || items.filter(i => norm(i.title).endsWith(want)).sort((a, b) => norm(a.title).length - norm(b.title).length)[0];   // endsWith = brand prefix only; never a longer variant ("X8" must not pick "X8 Pro")
   return hit ? 'https://www.gsmarena.com/' + hit.href : null;      // no loose "first result" guess: a wrong phone would poison the check
 }
 
@@ -1023,17 +1022,25 @@ module.exports = async (req, res) => {
     }
     const { data: models } = await supabase.from('models').select('model_id, model, spec_urls');
     const norm = t => String(t || '').toLowerCase().replace(/\b5g\b/g, '').replace(/[^a-z0-9]+/g, '');
-    let linked = 0; const linkedNames = [];
+    // MATCH RULE: exact name, or a title that is "<brand word(s)> + our name" (title ENDS with our name, e.g. "Xiaomi Redmi Note 13 Pro").
+    // NOT "contains": "Oppo F33" must never pick "Oppo F33 Pro", nor "Redmi A7" pick "Redmi A7 Pro 5G" (a wrong phone would poison the check).
+    const reset = !!(req.body || {}).reset;          // reset:true = recompute every model and remove links that no longer match
+    let linked = 0, removed = 0; const linkedNames = [];
     for (const m of models || []) {
-      if (m.spec_urls && m.spec_urls.beebom) continue;
-      const want = norm(m.model); if (want.length < 4) continue;
-      const hit = phones.find(ph => norm(ph.name) === want)
-        || phones.filter(ph => norm(ph.name).includes(want)).sort((a, b) => norm(a.name).length - norm(b.name).length)[0];
-      if (!hit) continue;
+      const had = m.spec_urls && m.spec_urls.beebom;
+      if (had && !reset) continue;
+      const want = norm(m.model);
+      const hit = want.length >= 4 ? (phones.find(ph => norm(ph.name) === want) || phones.filter(ph => norm(ph.name).endsWith(want)).sort((a, b) => norm(a.name).length - norm(b.name).length)[0]) : null;
+      if (!hit && !(reset && had)) continue;
+      if (!hit && reset && had && phones.length) {   // wrong old link: drop it (only when this run actually read pages)
+        const su = Object.assign({}, m.spec_urls); delete su.beebom;
+        await supabase.from('models').update({ spec_urls: su }).eq('model_id', m.model_id); removed++; continue;
+      }
+      if (hit && hit.url === had) continue;
       const { error } = await supabase.from('models').update({ spec_urls: Object.assign({}, m.spec_urls || {}, { beebom: hit.url }) }).eq('model_id', m.model_id);
       if (!error) { linked++; linkedNames.push(m.model + ' -> ' + hit.name); }
     }
-    return res.status(200).json({ ok: true, pages_scanned: scanned, phones_seen: phones.length, linked, linked_names: linkedNames, pages_empty: emptyPages >= 2, next_from: to + 1, log: log.slice(0, 5) });
+    return res.status(200).json({ ok: true, pages_scanned: scanned, phones_seen: phones.length, linked, removed_wrong: removed, linked_names: linkedNames, pages_empty: emptyPages >= 2, next_from: to + 1, log: log.slice(0, 5) });
   }
   if (action === 'spec-fetch') {
     const { model_id, source } = req.body || {};
