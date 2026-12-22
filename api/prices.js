@@ -201,17 +201,19 @@ module.exports = async (req, res) => {
     if (!model_id) return res.status(400).json({ error: 'model_id required' });
     try {
       const supabase = getSupabaseClient();
-      const [h, d, m, o] = await Promise.all([
+      const [h, d, m, o, v] = await Promise.all([
         supabase.from('price_history').select('price, source, noted_date').eq('model_id', model_id).order('noted_date', { ascending: true }).limit(2000),
         supabase.from('price_daily').select('source, price, captured_on').eq('model_id', model_id).order('captured_on', { ascending: true }).limit(2000),
         supabase.from('models').select('launch_price_inr, launch_date').eq('model_id', model_id).single(),
         supabase.from('ecom_offers').select('*').eq('model_id', model_id).order('captured_on', { ascending: true }).limit(1500),
+        supabase.from('ecom_variants').select('source, captured_on, variant_key, variant, price, mrp, deal_price').eq('model_id', model_id).order('captured_on', { ascending: true }).limit(3000),
       ]);
       // price_daily may not exist yet (SQL not run) -> just return an empty list for it
       return res.status(200).json({
         history: (h.data || []).map(r => ({ date: r.noted_date, price: Number(r.price), source: r.source })),
         daily: d.error ? [] : (d.data || []).map(r => ({ date: r.captured_on, source: r.source, price: Number(r.price) })),
         offers_history: o.error ? [] : (o.data || []),     // one row per platform per captured day (price, MRP, deal price, offers list)
+        variants_history: v.error ? [] : (v.data || []),    // price of every RAM/storage variant per platform per day
         launch_price: m.data ? m.data.launch_price_inr : null,
         launch_date: m.data ? m.data.launch_date : null,
       });
