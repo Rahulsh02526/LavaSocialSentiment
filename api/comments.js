@@ -71,6 +71,55 @@ module.exports = async (req, res) => {
     if (req.method === 'OPTIONS') return res.status(204).end();
   }
 
+  // ── Link finder, part 1: which models have NO Amazon / Flipkart link yet? (GET ?action=ecom-missing-links&source=Amazon|Flipkart[&all=1]) ──
+  //    all=1 -> every open model (used by the "relink" option to re-check existing links).
+  if (action === 'ecom-missing-links') {
+    if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    if (!allowScraperOrAdmin(req, res)) return;
+    const source = req.query.source;
+    if (!['Amazon', 'Flipkart'].includes(source)) return res.status(400).json({ error: 'source must be Amazon or Flipkart' });
+    try {
+      const supabase = getSupabaseClient();
+      const col = source === 'Amazon' ? 'amazon_url' : 'flipkart_url';
+      const { data, error } = await supabase.from('models').select('model_id, model, brand, amazon_url, flipkart_url, sentiment_frozen_at').order('model_id');
+      if (error) throw new Error(error.message);
+      const today = new Date().toISOString().slice(0, 10);
+      const models = (data || [])
+        .filter(m => !m.sentiment_frozen_at || m.sentiment_frozen_at >= today)          // only models still being tracked
+        .filter(m => req.query.all === '1' || !m[col]);
+      return res.status(200).json({ models });
+    } catch (e) { return res.status(500).json({ error: e.message }); }
+  }
+
+  // ── Link finder, part 2: save the link the collector picked (POST {model_id, source, url, force}) ──
+  //    Only fills an EMPTY link, unless force:true (relink). The URL is cleaned: Amazon -> https://www.amazon.in/dp/<ASIN>; Flipkart -> product address (+ ?pid=).
+  if (action === 'ecom-set-url') {
+    if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+    if (!allowScraperOrAdmin(req, res)) return;
+    const { model_id, source, url, force } = req.body || {};
+    if (!model_id || !['Amazon', 'Flipkart'].includes(source) || !url) return res.status(400).json({ error: 'model_id, source (Amazon|Flipkart) and url are required.' });
+    let clean = null;
+    if (source === 'Amazon') {
+      const a = String(url).match(/amazon\.in\/(?:[^/]+\/)?(?:dp|gp\/product)\/([A-Z0-9]{10})/i);
+      if (a) clean = 'https://www.amazon.in/dp/' + a[1].toUpperCase();
+    } else {
+      const f = String(url).match(/^https:\/\/www\.flipkart\.com\/[a-z0-9-]+\/p\/itm[a-z0-9]+/i);
+      const pid = String(url).match(/[?&]pid=([A-Z0-9]+)/);
+      if (f) clean = f[0] + (pid ? '?pid=' + pid[1] : '');
+    }
+    if (!clean) return res.status(400).json({ error: 'That is not a valid ' + source + ' product link.' });
+    try {
+      const supabase = getSupabaseClient();
+      const col = source === 'Amazon' ? 'amazon_url' : 'flipkart_url';
+      const { data: cur, error: gErr } = await supabase.from('models').select(col).eq('model_id', model_id).single();
+      if (gErr) throw new Error(gErr.message);
+      if (cur && cur[col] && !force) return res.status(200).json({ saved: false, reason: 'already has a link' });
+      const { error } = await supabase.from('models').update({ [col]: clean }).eq('model_id', model_id);
+      if (error) throw new Error(error.message);
+      return res.status(200).json({ saved: true, url: clean });
+    } catch (e) { return res.status(500).json({ error: e.message }); }
+  }
+
   // ── (2) Which models should the scraper visit? ──
   if (action === 'ecom-targets') {
     if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
