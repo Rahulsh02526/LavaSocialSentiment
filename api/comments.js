@@ -382,10 +382,31 @@ module.exports = async (req, res) => {
       const supabase = getSupabaseClient();
       const { data, error } = await supabase.from('spec_sources').select('*').eq('model_id', model_id);
       if (error) throw new Error(error.message);
+      // RAM / storage options also come from the variant tiles the collector read on Amazon / Flipkart (ecom_variants, latest day per platform).
+      // Those tiles list EVERY option (4/64, 4/128, 6/128, 6/256 ...), the single product page does not. Merged into that platform's spec row.
+      const rows = (data || []).map(r => ({ ...r, fields: { ...(r.fields || {}) } }));
+      try {
+        const { data: vr } = await supabase.from('ecom_variants').select('source, captured_on, variant').eq('model_id', model_id).order('captured_on', { ascending: false }).limit(200);
+        const latest = {};
+        (vr || []).forEach(v => { if (!latest[v.source]) latest[v.source] = v.captured_on; });
+        const bySrc = {};
+        (vr || []).filter(v => v.captured_on === latest[v.source]).forEach(v => {
+          const m = String(v.variant || '').match(/(\d{1,2})\s*GB RAM\s*·\s*(\d{1,4})\s*(GB|TB)/i);
+          if (!m) return;
+          const o = bySrc[v.source] = bySrc[v.source] || { ram: new Set(), sto: new Set() };
+          o.ram.add(+m[1]); o.sto.add(/TB/i.test(m[3]) ? +m[2] * 1024 : +m[2]);
+        });
+        Object.keys(bySrc).forEach(src => {
+          let row = rows.find(r => r.source === src);
+          if (!row) { row = { model_id, source: src, url: null, fetched_at: latest[src], fields: {} }; rows.push(row); }
+          const merge = (key, set) => { const old = Array.isArray(row.fields[key]) ? row.fields[key] : []; row.fields[key] = [...new Set([...old, ...set])].sort((a, b) => a - b); };
+          merge('ram_gb', bySrc[src].ram); merge('storage_gb', bySrc[src].sto);
+        });
+      } catch (_) { /* ecom_variants not created yet: ignore */ }
       return res.status(200).json({
         fields: specs.FIELDS.map(f => ({ key: f.key, label: f.label, group: f.group })),
-        sources: (data || []).map(r => ({ source: r.source, fetched_at: r.fetched_at, url: r.url })),
-        verified: specs.verifyModel(data || []),
+        sources: rows.map(r => ({ source: r.source, fetched_at: r.fetched_at, url: r.url })),
+        verified: specs.verifyModel(rows),
       });
     } catch (e) {
       console.error('spec-verified failed:', e);
