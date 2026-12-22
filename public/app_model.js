@@ -534,13 +534,28 @@ async function loadOffers() {
   try {
     const r = await apiGet('/api/comments?action=ecom-offers');
     STATE.ecomOffers = r.offers || [];
+    STATE.ecomVariants = r.variants || [];            // latest day's price of every RAM/storage variant (table ecom_variants)
   } catch (e) { STATE.ecomOffers = []; console.warn('offers not loaded:', e.message); }
 }
 const inr = n => '₹' + Math.round(n).toLocaleString('en-IN');
 const OFFER_COLORS = { 'Bank Offer': '#2874f0', 'Cashback': '#1a9e6e', 'Special Price': '#e8870e', 'No Cost EMI': '#7a4fd0', 'No cost EMI': '#7a4fd0', 'EMI Offer': '#7a4fd0', 'Exchange': '#c2410c', 'Exchange Offer': '#c2410c', 'Partner Offer': '#6b7a99', 'Coupon': '#d94040', 'Instant Discount': '#2874f0' };
 
-function offerCardHtml(source, row) {
-  const head = `<div style="font-weight:700; margin-bottom:6px;">${source}</div>`;
+// "All variants": the price of every RAM/storage variant the collector found on the platform (6/128, 8/256 ...).
+// The big price above is the variant of the saved product link (the "default" one); this list shows the others too.
+function variantsListHtml(variants, row) {
+  const vs = (variants || []).filter(v => v.price).slice().sort((a, b) => Number(a.price) - Number(b.price));
+  if (vs.length < 2) return '';
+  return `<div style="margin:0 0 10px; border:1px solid var(--border); border-radius:6px; padding:6px 10px; background:var(--bg-soft, #f7f8fb);">
+    <div style="font-size:10px; color:var(--text-faint); margin-bottom:3px;">ALL VARIANTS · ${vs[0].captured_on || ''}</div>
+    ${vs.map(v => `<div style="display:flex; justify-content:space-between; gap:10px; font-size:12px; padding:1px 0;">
+        <span>${escapeHtml(v.variant || 'Variant')}${row && row.variant && v.variant === row.variant ? ' <span style="color:var(--text-faint); font-size:10px;">(default link)</span>' : ''}</span>
+        <span><b>${inr(v.price)}</b>${v.mrp && Number(v.mrp) > Number(v.price) ? ` <span style="color:var(--text-faint); text-decoration:line-through; font-size:11px;">${inr(v.mrp)}</span>` : ''}${v.deal_price ? ` <span style="color:var(--pos); font-size:11px;">· ${inr(v.deal_price)} with offer</span>` : ''}</span>
+      </div>`).join('')}
+  </div>`;
+}
+
+function offerCardHtml(source, row, variants) {
+  const head = `<div style="font-weight:700; margin-bottom:6px;">${source}${row && row.variant ? ` <span style="font-weight:400; font-size:11px; color:var(--text-faint);">· price for ${escapeHtml(row.variant)}</span>` : ''}</div>`;
   if (!row) return `<div style="border:1px solid var(--border); border-radius:8px; padding:12px 14px;">${head}<div style="color:var(--text-faint); font-size:12px;">Not captured yet (the daily collector captures offers together with reviews).</div></div>`;
   const offers = Array.isArray(row.offers) ? row.offers : [];
   return `<div style="border:1px solid var(--border); border-radius:8px; padding:12px 14px;">
@@ -550,6 +565,7 @@ function offerCardHtml(source, row) {
       ${row.mrp ? `<span style="color:var(--text-faint); text-decoration:line-through;">${inr(row.mrp)}</span>` : ''}
       ${row.discount_pct ? `<span class="badge pos">${Math.round(row.discount_pct)}% off</span>` : ''}
     </div>
+    ${variantsListHtml(variants, row)}
     ${row.deal_price && row.price && row.deal_price < row.price ? `<div style="margin:-2px 0 8px; font-size:13px;">With best bank offer: <b style="color:var(--pos);">${inr(row.deal_price)}</b> <span style="color:var(--text-faint);">(–${inr(row.price - row.deal_price)})</span></div>` : (row.deal_price ? `<div style="margin:-2px 0 8px; font-size:13px;">With best bank offer: <b>${inr(row.deal_price)}</b></div>` : '')}
     ${offers.length ? offers.map(o => `
       <div style="display:flex; gap:8px; margin:5px 0; font-size:12px; line-height:1.4;">
@@ -568,8 +584,8 @@ function renderOfferBox(modelId) {
     <div class="panel" style="margin-bottom:18px;">
       <div class="panel-title">🏷️ Offers &amp; Discounts <span style="font-weight:400; color:var(--text-faint); font-size:11px;">— price, MRP and card/bank offers as seen on the product page</span></div>
       <div class="grid-4" style="grid-template-columns:repeat(2, minmax(0, 1fr));">
-        ${offerCardHtml('Flipkart', rows.find(r => r.source === 'Flipkart'))}
-        ${offerCardHtml('Amazon', rows.find(r => r.source === 'Amazon'))}
+        ${offerCardHtml('Flipkart', rows.find(r => r.source === 'Flipkart'), (STATE.ecomVariants || []).filter(v => String(v.model_id) === String(modelId) && v.source === 'Flipkart'))}
+        ${offerCardHtml('Amazon', rows.find(r => r.source === 'Amazon'), (STATE.ecomVariants || []).filter(v => String(v.model_id) === String(modelId) && v.source === 'Amazon'))}
       </div>
       ${offerHistoryHtml(modelId)}
     </div>`;
@@ -626,6 +642,7 @@ async function loadPriceTrend(modelId) {
   renderOfferBox(modelId);                       // adds the offer-history section now that the data is here
 }
 
+function setTrendVariant(v) { STATE.trendVariant = v; if (STATE.selectedModelId) renderPriceTrend(STATE.selectedModelId); }
 function setPriceRange(r) { STATE.priceRange = r; if (STATE.selectedModelId) renderPriceTrend(STATE.selectedModelId); }
 
 function renderPriceTrend(modelId) {
@@ -633,13 +650,21 @@ function renderPriceTrend(modelId) {
   const d = STATE.priceTrend[modelId];
   if (!box || !d || STATE.selectedModelId !== modelId) return;
   const DAY = 86400000, t = s => new Date(s + 'T00:00:00').getTime();
-  const range = STATE.priceRange || '12';
-  const cutoff = range === 'all' ? 0 : Date.now() - Number(range) * 30.4 * DAY;
-  const keep = p => p.price > 0 && t(p.date) >= cutoff;
-  const best = (d.history || []).filter(keep).map(p => ({ x: t(p.date), y: p.price, d: p.date, tip: 'Best price (' + (p.source || '') + ')' }));
+  // The trend starts on 1 Dec 2026 - the day regular daily capture began. Older rows (one-off bulk uploads, scattered
+  // "best price" points) are left out on purpose, so the chart only shows prices captured the same way every day.
+  const TREND_START = '2026-12-01';
+  const range = STATE.priceRange || 'all';                       // '7' | '30' (days) | 'all'
+  const cutoff = range === 'all' ? 0 : Date.now() - Number(range) * DAY;
+  const keep = p => p.price > 0 && p.date >= TREND_START && t(p.date) >= cutoff;
+  const best = [];                                  // old 'best price when changed' history is no longer drawn (see TREND_START)
   // per-platform daily price: the daily price job (price_daily) + the price the collector read on the product page (ecom_offers).
   // If both exist for the same day the price job's value is used.
+  // Variant filter: '' = the saved-link (default) variant as before; otherwise the chosen RAM/storage variant from ecom_variants.
+  const vsel = STATE.trendVariant || '';
+  const vh = (d.variants_history || []);
+  const vkeys = [...new Set(vh.map(r => r.variant_key))].sort();
   const dailyOf = src => {
+    if (vsel) return vh.filter(r => r.source === src && r.variant_key === vsel && r.price).map(r => ({ date: r.captured_on, price: Number(r.price) })).filter(keep).map(p => ({ x: t(p.date), y: p.price, d: p.date, tip: src + ' · ' + vsel }));
     const m = {};
     (d.offers_history || []).filter(o => o.source === src && o.price).forEach(o => { m[o.captured_on] = Number(o.price); });
     (d.daily || []).filter(p => p.source === src).forEach(p => { m[p.date] = p.price; });
@@ -647,15 +672,17 @@ function renderPriceTrend(modelId) {
   };
   const am = dailyOf('Amazon'), fk = dailyOf('Flipkart');
   // "deal price" = price after the best bank-card offer (from the collector)
-  const dealOf = src => (d.offers_history || []).filter(o => o.source === src && o.deal_price && keep({ price: 1, date: o.captured_on }))
+  const dealOf = src => (vsel ? vh.filter(r => r.source === src && r.variant_key === vsel && r.deal_price).map(r => ({ captured_on: r.captured_on, deal_price: r.deal_price }))
+                              : (d.offers_history || []).filter(o => o.source === src && o.deal_price))
+    .filter(o => keep({ price: 1, date: o.captured_on }))
     .map(o => ({ x: t(o.captured_on), y: Number(o.deal_price), d: o.captured_on, tip: src + ' with best bank offer' }));
   const amDeal = dealOf('Amazon'), fkDeal = dealOf('Flipkart');
   const all = [...best, ...am, ...fk, ...amDeal, ...fkDeal];
   const listing = [...best, ...am, ...fk];            // stats use real listing prices only (not offer prices)
-  const rangeBtns = [['3', '3M'], ['6', '6M'], ['12', '12M'], ['all', 'All']].map(([v, l]) =>
+  const rangeBtns = [['7', '7D'], ['30', '30D'], ['all', 'All']].map(([v, l]) =>
     `<button onclick="setPriceRange('${v}')" style="padding:3px 10px; ${range === v ? 'background:var(--accent); color:#fff; border-color:var(--accent);' : ''}">${l}</button>`).join(' ');
   const head = `<div class="panel-title" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-      <span>📈 Price Trend <span style="font-weight:400; color:var(--text-faint); font-size:11px;">— Amazon vs Flipkart over time</span></span><span>${rangeBtns}</span></div>`;
+      <span>📈 Price Trend <span style="font-weight:400; color:var(--text-faint); font-size:11px;">— Amazon vs Flipkart, daily since 1 Dec 2026</span></span><span>${vkeys.length >= 2 ? `<select onchange="setTrendVariant(this.value)" style="margin-right:8px; padding:3px 6px;"><option value="">Default variant</option>${vkeys.map(k => `<option value="${escapeHtml(k)}" ${k === vsel ? 'selected' : ''}>${escapeHtml(k)}</option>`).join('')}</select>` : ''}${rangeBtns}</span></div>`;
   if (!all.length) { box.innerHTML = `<div class="panel" style="margin-bottom:18px;">${head}<div class="empty-state"><div class="title">No price history in this period</div></div></div>`; return; }
 
   // ---- scales ----
@@ -669,7 +696,7 @@ function renderPriceTrend(modelId) {
   // ---- axes ----
   let grid = '';
   for (let i = 0; i <= 4; i++) { const v = y0 + (y1 - y0) * i / 4; grid += `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--border)" stroke-width="1"/><text x="${L - 8}" y="${Y(v) + 4}" text-anchor="end" font-size="10" fill="var(--text-faint)">${inr(v)}</text>`; }
-  for (let i = 0; i <= 4; i++) { const xv = x0 + (x1 - x0) * i / 4; grid += `<text x="${X(xv)}" y="${H - 10}" text-anchor="middle" font-size="10" fill="var(--text-faint)">${new Date(xv).toLocaleDateString('en-IN', { month: 'short', year: '2-digit' })}</text>`; }
+  for (let i = 0; i <= 4; i++) { const xv = x0 + (x1 - x0) * i / 4; grid += `<text x="${X(xv)}" y="${H - 10}" text-anchor="middle" font-size="10" fill="var(--text-faint)">${new Date(xv).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}</text>`; }
   // ---- series ----
   const step = pts => { let out = ''; pts.forEach((p, i) => { out += (i ? `H${X(p.x)}V${Y(p.y)}` : `M${X(p.x)},${Y(p.y)}`); }); return out + (pts.length ? `H${X(x1)}` : ''); };   // step line: price holds until it changes
   const line = pts => pts.map((p, i) => (i ? 'L' : 'M') + X(p.x) + ',' + Y(p.y)).join('');
@@ -687,8 +714,12 @@ function renderPriceTrend(modelId) {
   // ---- quick stats over the visible period ----
   const S = listing.length ? listing : all;
   const lo = S.reduce((a, b) => (b.y < a.y ? b : a)), hi = S.reduce((a, b) => (b.y > a.y ? b : a));
-  const latest = S.reduce((a, b) => (b.x >= a.x ? b : a));
-  const first = S.reduce((a, b) => (b.x < a.x ? b : a));
+  // "Change in period" is measured on ONE platform's own line (the one with more daily points), never across Amazon and Flipkart:
+  // mixing the two would show a fake jump between the platforms.
+  const chgSeries = (fk.length > am.length ? fk : am).length ? (fk.length > am.length ? fk : am) : S;
+  const chgName = chgSeries === fk ? 'Flipkart' : chgSeries === am ? 'Amazon' : '';
+  const latest = chgSeries.reduce((a, b) => (b.x >= a.x ? b : a));
+  const first = chgSeries.reduce((a, b) => (b.x < a.x ? b : a));
   const chg = latest.y - first.y;
   const stat = (l, v, sub) => `<div class="kpi"><div class="kpi-label">${l}</div><div class="kpi-value" style="font-size:18px;">${v}</div><div class="kpi-sub">${sub || ''}</div></div>`;
   const legend = [[best.length, C.best, 'Best price (when changed)'], [am.length, C.am, 'Amazon (daily)'], [fk.length, C.fk, 'Flipkart (daily)'], [amDeal.length, C.am, 'Amazon with bank offer (dashed)'], [fkDeal.length, C.fk, 'Flipkart with bank offer (dashed)']].filter(x => x[0])
@@ -697,7 +728,7 @@ function renderPriceTrend(modelId) {
     <div class="grid-3" style="margin-bottom:10px;">
       ${stat('Lowest', inr(lo.y), lo.tip + ' · ' + lo.d)}
       ${stat('Highest', inr(hi.y), hi.tip + ' · ' + hi.d)}
-      ${stat('Change in period', (chg < 0 ? '–' : '+') + inr(Math.abs(chg)), first.d + ' → ' + latest.d)}
+      ${stat('Change in period', (chg < 0 ? '–' : '+') + inr(Math.abs(chg)), (chgName ? chgName + ' · ' : '') + first.d + ' → ' + latest.d)}
     </div>
     ${svg}
     <div style="margin-top:6px;">${legend}</div>
