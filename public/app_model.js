@@ -88,37 +88,6 @@ function renderModelDeepDiveBody() {
     <div id="priceTrendBox"></div>
     <div id="specBox"></div>
 
-    ${spec || phone.image_url ? `
-    <div class="panel">
-      <div style="display:flex; gap:24px; align-items:flex-start;">
-        ${phone.image_url ? `
-        <div style="flex-shrink:0; text-align:center;">
-          <img src="${escapeHtml(phone.image_url)}"
-            alt="${escapeHtml(phone.model)}"
-            style="width:180px; height:260px; object-fit:contain; border-radius:8px; background:var(--panel-2); padding:12px;"
-            onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
-          <div style="display:none; width:180px; height:260px; background:var(--panel-2); border-radius:8px; align-items:center; justify-content:center; color:var(--text-faint); font-size:12px; flex-direction:column; gap:6px;">
-            <span style="font-size:32px;">📱</span>
-            <span>No image</span>
-          </div>
-        </div>` : ''}
-        ${spec ? `
-        <div style="flex:1;">
-          <div class="panel-title">Imported specifications <span style="font-weight:400; color:var(--text-faint); font-size:11px;">— not cross-verified (see "Verified Specifications" below)</span></div>
-          <div class="grid-4">
-            <div><label>RAM</label><div style="font-size:13px;">${(spec.ram_variants||[]).join(' / ')}</div></div>
-            <div><label>Storage</label><div style="font-size:13px;">${(spec.storage_variants||[]).join(' / ')}</div></div>
-            <div><label>Display</label><div style="font-size:13px;">${spec.display||'–'}</div></div>
-            <div><label>Battery</label><div style="font-size:13px;">${spec.battery_mah?spec.battery_mah+' mAh':'–'}${spec.fast_charging_w?', '+spec.fast_charging_w+'W charging':''}</div></div>
-            <div><label>Rear Camera</label><div style="font-size:13px;">${spec.rear_camera||'–'}</div></div>
-            <div><label>Front Camera</label><div style="font-size:13px;">${spec.front_camera||'–'}</div></div>
-            <div><label>OS</label><div style="font-size:13px;">${spec.os||'–'}</div></div>
-            <div><label>Weight</label><div style="font-size:13px;">${spec.weight_g?spec.weight_g+'g':'–'}</div></div>
-          </div>
-        </div>` : ''}
-      </div>
-    </div>` : ''}
-
     <div class="panel">
       ${(phone.kv_usp || phone.kv_positioning) ? `
       <div class="panel" style="margin-bottom:16px; border-color:rgba(212,168,71,0.3);">
@@ -768,37 +737,81 @@ function specTipText(v) {
   return 'No source has this yet';
 }
 
+// ONE specifications block: phone photo on the left, grouped tiles on the right.
+// Every value is shown only if 2+ sources agree (green dot); hover a value for the sources and read dates. Blank = not verified.
+const SPEC_TILES = [
+  { title: 'Processor',          icon: '⚙️', keys: ['chipset', 'cpu_cores', 'cpu_clock_ghz', 'process_nm', 'gpu'] },
+  { title: 'Memory & Storage',   icon: '🧠', keys: ['ram_gb', 'storage_gb', 'storage_type'] },
+  { title: 'Display',            icon: '🖥️', keys: ['display_size_in', 'display_type', 'resolution', 'refresh_hz', 'peak_nits'] },
+  { title: 'Rear Camera',        icon: '📷', keys: ['rear_main_mp', 'rear_cam_count', 'rear_cams_mp', 'rear_cam_types', 'ois'] },
+  { title: 'Front Camera',       icon: '🤳', keys: ['front_mp'] },
+  { title: 'Battery & Charging', icon: '🔋', keys: ['battery_mah', 'charging_w', 'wireless_charging'] },
+  { title: 'Build',              icon: '🛡️', keys: ['ip_rating', 'weight_g', 'thickness_mm', 'back_material'] },
+  { title: 'Connectivity',       icon: '📡', keys: ['five_g', 'wifi', 'bluetooth', 'nfc', 'usb', 'sim'] },
+  { title: 'Audio & Sensors',    icon: '🔊', keys: ['stereo_speakers', 'headphone_jack', 'fingerprint'] },
+  { title: 'Software',           icon: '🤖', keys: ['android_version'] },
+];
+// units added on screen (the stored value is a plain number)
+const SPEC_UNITS = { display_size_in: ' in', refresh_hz: ' Hz', peak_nits: ' nits', battery_mah: ' mAh', charging_w: ' W', rear_main_mp: ' MP', front_mp: ' MP',
+  weight_g: ' g', thickness_mm: ' mm', cpu_clock_ghz: ' GHz', process_nm: ' nm', ram_gb: ' GB', storage_gb: ' GB', android_version: '' };
 function renderVerifiedSpecs(modelId) {
   const box = document.getElementById('specBox'), d = STATE.specVerified[modelId];
   if (!box || !d || STATE.selectedModelId !== modelId) return;
-  const groups = []; d.fields.forEach(f => { let g = groups.find(x => x.name === f.group); if (!g) groups.push(g = { name: f.group, fields: [] }); g.fields.push(f); });
+  const phone = (STATE.phones || []).find(p => String(p.model_id) === String(modelId)) || {};
+  const label = Object.fromEntries(d.fields.map(f => [f.key, f.label]));
   const total = d.fields.length, ok = d.fields.filter(f => d.verified[f.key].status === 'verified').length;
   const dt = s => new Date(s).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
-  const cell = f => {
-    const v = d.verified[f.key], good = v.status === 'verified';
-    const tip = specTipText(v).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/\n/g, '&#10;');
-    return `<div class="sv-cell" data-tip="${tip}">
-      <label>${escapeHtml(f.label)}</label>
-      <div style="font-size:13px; ${good ? '' : 'color:var(--text-faint);'}">${good ? '<span style="color:var(--pos); font-size:10px;">●</span> ' + escapeHtml(v.shown) : '—'}</div>
+  const esc = t => String(t).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  // one line inside a tile: small label + value (or a dash when not verified); first line of a tile is the big one
+  const row = (key, big) => {
+    const v = d.verified[key]; if (!v) return '';
+    const good = v.status === 'verified';
+    const tip = esc(specTipText(v)).replace(/\n/g, '&#10;');
+    const short = (label[key] || key).replace(/\s*\([^)]*\)\s*$/, '');          // "Battery (mAh)" -> "Battery"
+    return `<div class="sv-cell" data-tip="${tip}" style="${big ? 'margin-bottom:6px;' : 'display:flex; justify-content:space-between; gap:8px; padding:2px 0;'}">
+      ${big ? '' : `<span style="font-size:11px; color:var(--text-faint);">${escapeHtml(short)}</span>`}
+      <span style="${big ? 'font-size:19px; font-weight:700;' : 'font-size:12.5px; text-align:right;'} ${good ? '' : 'color:var(--text-faint); font-weight:400;'}">${good ? '<span style="color:var(--pos); font-size:9px; vertical-align:middle;">●</span> ' + escapeHtml(v.shown) + (SPEC_UNITS[key] || '') : '—'}</span>
     </div>`;
   };
+  const tile = t => {
+    const have = t.keys.filter(k => d.verified[k]);
+    if (!have.length) return '';
+    const n = have.filter(k => d.verified[k].status === 'verified').length;
+    const [first, ...rest] = have;
+    return `<div style="border:1px solid var(--border); border-radius:10px; padding:12px 14px; background:var(--panel);">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+        <span style="font-size:11px; font-weight:700; letter-spacing:.05em; text-transform:uppercase; color:var(--text-faint);">${t.icon} ${escapeHtml(t.title)}</span>
+        <span style="font-size:10px; color:var(--text-faint);">${n}/${have.length}</span>
+      </div>
+      ${t.keys.length > 1 ? `<div style="font-size:11px; color:var(--text-faint); margin-bottom:1px;">${escapeHtml((label[first] || first).replace(/\s*\([^)]*\)\s*$/, ''))}</div>` : ''}
+      ${row(first, true)}
+      ${rest.map(k => row(k, false)).join('')}
+    </div>`;
+  };
+  const photo = phone.image_url ? `
+      <img src="${escapeHtml(phone.image_url)}" alt="${escapeHtml(phone.model || '')}" style="width:100%; height:250px; object-fit:contain; border-radius:8px; background:var(--panel-2); padding:10px; box-sizing:border-box;"
+        onerror="this.style.display='none'; this.nextElementSibling.style.display='flex';">
+      <div style="display:none; width:100%; height:250px; background:var(--panel-2); border-radius:8px; align-items:center; justify-content:center; flex-direction:column; color:var(--text-faint); font-size:12px;"><span style="font-size:32px;">📱</span>No image</div>`
+    : `<div style="display:flex; width:100%; height:250px; background:var(--panel-2); border-radius:8px; align-items:center; justify-content:center; flex-direction:column; color:var(--text-faint); font-size:12px;"><span style="font-size:32px;">📱</span>No image</div>`;
   box.innerHTML = `
     <style>
-      .sv-cell { position:relative; cursor:help; padding:4px 0; }
-      .sv-cell:hover::after { content:attr(data-tip); position:absolute; left:0; bottom:100%; z-index:50; width:max-content; max-width:340px; white-space:pre-line;
-        background:#1f2937; color:#fff; font-size:11px; line-height:1.45; padding:8px 10px; border-radius:6px; box-shadow:0 4px 14px rgba(0,0,0,.25); pointer-events:none; }
+      .sv-cell { position:relative; cursor:help; }
+      .sv-cell:hover::after { content:attr(data-tip); position:absolute; left:0; bottom:100%; z-index:50; width:max-content; max-width:340px; white-space:pre-line; text-align:left;
+        background:#1f2937; color:#fff; font-size:11px; line-height:1.45; padding:8px 10px; border-radius:6px; box-shadow:0 4px 14px rgba(0,0,0,.25); pointer-events:none; font-weight:400; }
     </style>
     <div class="panel" style="margin-bottom:18px;">
-      <div class="panel-title">✅ Verified Specifications <span style="font-weight:400; color:var(--text-faint); font-size:11px;">— shown only when 2+ sources agree · hover a value for sources and date</span></div>
-      <div style="font-size:12px; margin-bottom:10px;">
-        <b>${ok} / ${total}</b> verified ·
-        Sources read: ${d.sources.length ? d.sources.map(s => `${escapeHtml(s.source)} (${dt(s.fetched_at)})`).join(', ') : '<span style="color:var(--text-faint);">none yet</span>'}
-        ${d.sources.length < 2 ? '<span style="color:var(--neg);"> · needs at least 2 sources before anything can be verified</span>' : ''}
+      <div class="panel-title">✅ Specifications <span style="font-weight:400; color:var(--text-faint); font-size:11px;">— a value is shown only when 2+ sources agree · hover a value for sources and date</span></div>
+      <div style="display:flex; gap:20px; align-items:flex-start; flex-wrap:wrap;">
+        <div style="flex:0 0 210px; max-width:100%;">
+          ${photo}
+          <div style="font-weight:700; margin-top:8px;">${escapeHtml(phone.model || '')}</div>
+          <div style="font-size:12px; margin-top:2px;"><b>${ok} / ${total}</b> verified</div>
+          <div style="font-size:11px; color:var(--text-faint); margin-top:4px; line-height:1.5;">Sources read: ${d.sources.length ? d.sources.map(s => `${escapeHtml(s.source)} (${dt(s.fetched_at)})`).join(', ') : 'none yet'}</div>
+          ${d.sources.length < 2 ? '<div style="font-size:11px; color:var(--neg); margin-top:4px;">Needs at least 2 sources before anything can be verified.</div>' : ''}
+        </div>
+        <div style="flex:1 1 520px; min-width:0; display:grid; grid-template-columns:repeat(auto-fill, minmax(240px, 1fr)); gap:12px;">
+          ${SPEC_TILES.map(tile).join('')}
+        </div>
       </div>
-      ${groups.map(g => `
-        <div style="margin-bottom:12px;">
-          <div style="font-size:11px; font-weight:700; letter-spacing:.04em; text-transform:uppercase; color:var(--text-faint); margin-bottom:4px;">${escapeHtml(g.name)}</div>
-          <div style="display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:4px 16px;">${g.fields.map(cell).join('')}</div>
-        </div>`).join('')}
     </div>`;
 }
