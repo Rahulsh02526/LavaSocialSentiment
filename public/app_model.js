@@ -110,7 +110,7 @@ function renderModelDeepDiveBody() {
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Variant</th><th class="num">Launch Price</th><th class="num">Current Price</th><th class="num">Difference</th><th class="num">vs Base</th></tr>
+            <tr><th>Variant</th><th class="num" style="text-align:right;">Launch Price</th><th class="num" style="text-align:right;">Current Price</th><th class="num" style="text-align:right;">Difference</th><th class="num" style="text-align:right;">vs Base</th></tr>
           </thead>
           <tbody>
             ${Object.entries(phone.variant_prices).sort((a,b) => (a[1].launch||0)-(b[1].launch||0)).map(([label, prices]) => {
