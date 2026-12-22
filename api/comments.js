@@ -209,7 +209,7 @@ module.exports = async (req, res) => {
   if (action === 'ecom-offer') {
     if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
     if (!allowScraperOrAdmin(req, res)) return;
-    const { model_id, source, price, mrp, discount_pct, deal_price, offers } = req.body || {};
+    const { model_id, source, price, mrp, discount_pct, deal_price, offers, variant, variants } = req.body || {};
     if (!model_id || !['Amazon', 'Flipkart'].includes(source)) {
       return res.status(400).json({ error: 'Body must include model_id and source (Amazon|Flipkart).' });
     }
@@ -226,14 +226,39 @@ module.exports = async (req, res) => {
         price: num(price), mrp: num(mrp), deal_price: num(deal_price),
         discount_pct: num(discount_pct) !== null && num(discount_pct) >= 0 && num(discount_pct) <= 90 ? num(discount_pct) : null,
         offers: cleanOffers,
+        variant: variant ? String(variant).slice(0, 100) : null,      // e.g. "6 GB RAM · 128 GB" - which variant this price is for
       };
       let { error } = await supabase.from('ecom_offers').upsert(row, { onConflict: 'model_id,source,captured_on' });
-      if (error && /deal_price/i.test(error.message)) {            // column not added yet -> save without it
-        const { deal_price: _skip, ...plain } = row;
+      if (error && /deal_price|variant/i.test(error.message)) {    // a column is not added yet -> save without the optional ones
+        const { deal_price: _d, variant: _v, ...plain } = row;
+        if (!/deal_price/i.test(error.message)) plain.deal_price = row.deal_price;
         ({ error } = await supabase.from('ecom_offers').upsert(plain, { onConflict: 'model_id,source,captured_on' }));
       }
       if (error) throw new Error(error.message);
-      return res.status(200).json({ saved: true, offers: cleanOffers.length });
+      // Every RAM/storage variant seen today (table ecom_variants; skipped quietly if the table is not created yet)
+      let variantsSaved = 0;
+      if (Array.isArray(variants) && variants.length) {
+        const vrows = variants.slice(0, 12).map(v => ({
+          model_id, source, captured_on: row.captured_on,
+          variant_key: String((v && v.variant) || 'default').trim().slice(0, 60) || 'default',
+          variant: v && v.variant ? String(v.variant).slice(0, 100) : null,
+          price: num(v && v.price), mrp: num(v && v.mrp),
+          deal_price: num(v && v.deal_price) && num(v.price) && num(v.deal_price) < num(v.price) ? num(v.deal_price) : null,
+          url: v && v.url ? String(v.url).slice(0, 300) : null,
+        })).filter(v => v.price && v.price >= 3000);
+        if (vrows.length) {
+          const { error: vErr } = await supabase.from('ecom_variants').upsert(vrows, { onConflict: 'model_id,source,captured_on,variant_key' });
+          if (!vErr) variantsSaved = vrows.length; else console.warn('ecom_variants not saved:', vErr.message);
+        }
+      }
+      // The price the collector read on the live product page is the freshest listing price we have: keep the model's
+      // top-card price (Amazon ₹ / Flipkart ₹) in step with it, so the cards and the offers panel never disagree.
+      // (A reading below 3000 is treated as a misread and ignored.)
+      if (row.price && row.price >= 3000) {
+        const col = source === 'Amazon' ? 'amazon_price' : 'flipkart_price';
+        await supabase.from('models').update({ [col]: row.price, price_last_updated: row.captured_on }).eq('model_id', model_id);
+      }
+      return res.status(200).json({ saved: true, offers: cleanOffers.length, variants: variantsSaved });
     } catch (e) {
       console.error('ecom-offer failed:', e);
       return res.status(500).json({ error: e.message });
@@ -250,7 +275,15 @@ module.exports = async (req, res) => {
       if (error) throw new Error(error.message);
       const latest = {};
       for (const r of data || []) { const k = r.model_id + '|' + r.source; if (!latest[k]) latest[k] = r; }
-      return res.status(200).json({ offers: Object.values(latest) });
+      // latest day's variants per model + platform (empty list if the table does not exist yet)
+      let variants = [];
+      try {
+        const { data: vd } = await supabase.from('ecom_variants').select('*').order('captured_on', { ascending: false }).limit(5000);
+        const newest = {};
+        for (const r of vd || []) { const k = r.model_id + '|' + r.source; if (!newest[k]) newest[k] = r.captured_on; }
+        variants = (vd || []).filter(r => r.captured_on === newest[r.model_id + '|' + r.source]);
+      } catch (_) { /* table not created yet */ }
+      return res.status(200).json({ offers: Object.values(latest), variants });
     } catch (e) {
       console.error('ecom-offers failed:', e);
       return res.status(500).json({ error: e.message });
