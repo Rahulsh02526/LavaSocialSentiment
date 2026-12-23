@@ -1,4 +1,4 @@
-// api/prices.js
+  // api/prices.js
 // Merged: update-price + bulk-update-ratings + ecom-scrape
 // POST /api/prices?action=update     — single price update
 // POST /api/prices?action=ratings    — bulk ratings from Excel
@@ -12,7 +12,7 @@ const { requireAdmin, requireViewer } = require('../lib/auth');
 
 // ---- E-com price scraping helpers ----------------------------------------
 
-const SCRAPE_BATCH_SIZE = 5; // models per run — keeps Vercel under 60s timeout
+const SCRAPE_BATCH_SIZE = 3; // models per call — each model now fetches every known variant page; the workflow loops until nothing is pending
 
 function extractPriceFromHtml(html, source) {
   // Try JSON-LD first (most reliable across both platforms)
@@ -107,6 +107,56 @@ function extractImageFromHtml(html, source) {
   return null;
 }
 
+// ---- Base-variant helpers ---------------------------------------------------------
+// The daily server run can only read the page's DEFAULT variant (often the highest spec). To keep the price series
+// like-for-like we only accept a server price when the page shows the model's BASE variant (smallest RAM, then storage),
+// as learned from the browser collector's ecom_variants rows. Otherwise the last base-variant price is kept (its date is shown).
+function variantKey(label) {           // "4 GB RAM · 64 GB" -> [4, 64]; storage in GB (TB x1024)
+  const m = String(label || '').match(/(\d+)\s*GB\s*RAM\D+(\d+)\s*(GB|TB)/i);
+  return m ? [Number(m[1]), Number(m[2]) * (/TB/i.test(m[3]) ? 1024 : 1)] : null;
+}
+function pageVariantFromTitle(title) { // "(Shadow Black, 64 GB) (4 GB RAM)" or "4GB RAM, 64GB Storage" -> [4, 64]
+  let ram = null, rom = null;
+  const re = /(\d+)\s*(GB|TB)(\s*RAM)?/gi; let m;
+  while ((m = re.exec(String(title || '')))) {
+    const n = Number(m[1]) * (/TB/i.test(m[2]) ? 1024 : 1);
+    if (m[3]) { if (ram === null) ram = Number(m[1]); } else if (rom === null) rom = n;
+  }
+  return ram !== null && rom !== null ? [ram, rom] : null;
+}
+function pickBase(labels) {
+  let best = null;
+  for (const l of labels) { const k = variantKey(l); if (k && (!best || k[0] < best.k[0] || (k[0] === best.k[0] && k[1] < best.k[1]))) best = { l, k }; }
+  return best;
+}
+
+// Fetch every known variant page (urls learned by the browser collector) of one model on one platform, IN PARALLEL.
+// A page is accepted only if its title shows the SAME RAM/storage as the stored variant and the price is plausible
+// (0.5x-1.6x of that variant's last price). Accepted prices are saved to ecom_variants for today; a row already saved
+// today by the browser collector (it also has MRP / bank-offer price) is never overwritten.
+async function fetchVariantPrices(supabase, modelId, source, vars, today, log) {
+  const origin = source === 'Amazon' ? 'https://www.amazon.in' : 'https://www.flipkart.com';
+  const todo = vars.filter(v => v.url).slice(0, 6);
+  const got = await Promise.all(todo.map(async v => {
+    const url = /^https?:/i.test(v.url) ? v.url : origin + v.url;
+    const r = await fetchPriceFromUrl(url, source.toLowerCase());
+    const want = variantKey(v.variant), seen = pageVariantFromTitle(r.title);
+    if (!r.price) return { v, why: r.error || 'no price' };
+    if (!want || !seen || want[0] !== seen[0] || want[1] !== seen[1]) return { v, why: 'page variant ' + (seen ? seen[0] + '/' + seen[1] : '?') + ' != ' + v.variant };
+    if (v.price && (r.price > v.price * 1.6 || r.price < v.price * 0.5)) return { v, why: 'price ' + r.price + ' implausible vs last ' + v.price };
+    return { v, price: r.price, url };
+  }));
+  const ok = got.filter(g => g.price);
+  got.filter(g => !g.price).forEach(g => log.push('   ' + source + ' ' + g.v.variant + ': skip (' + g.why + ')'));
+  if (ok.length) {
+    const rows = ok.map(g => ({ model_id: modelId, source, captured_on: today, variant_key: String(g.v.variant).trim().slice(0, 60), variant: g.v.variant, price: g.price, mrp: null, deal_price: null, url: g.url.slice(0, 300) }));
+    try { await supabase.from('ecom_variants').upsert(rows, { onConflict: 'model_id,source,captured_on,variant_key', ignoreDuplicates: true }); } catch (_) {}
+  }
+  const base = pickBase(ok.map(g => g.v.variant));
+  const basePrice = base ? ok.find(g => g.v.variant === base.l).price : null;
+  return { basePrice, baseLabel: base ? base.l : null, count: ok.length, total: todo.length };
+}
+
 async function fetchPriceFromUrl(url, source) {
   const headers = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -124,7 +174,10 @@ async function fetchPriceFromUrl(url, source) {
     const html = await resp.text();
     const price = extractPriceFromHtml(html, source);
     const image = extractImageFromHtml(html, source);
-    return { price, image, error: price ? null : 'Price not found in page' };
+    // page title / og:title carries the variant, e.g. "Infinix SMART 20 (Shadow Black, 64 GB) (4 GB RAM)"
+    const title = ((html.match(/property=["']og:title["'][^>]*content=["']([^"']*)["']/i) || [])[1]
+      || (html.match(/<title[^>]*>([^<]*)<\/title>/i) || [])[1] || '').trim();
+    return { price, image, title, error: price ? null : 'Price not found in page' };
   } catch (e) {
     clearTimeout(timeoutId);
     return { price: null, image: null, error: e.name === 'AbortError' ? 'Timeout (15s)' : e.message };
@@ -494,6 +547,18 @@ module.exports = async (req, res) => {
 
       const results = { updated: 0, failed: 0 };
 
+      // Base variant per model + platform (from the latest browser capture in ecom_variants)
+      const baseBy = {};   // 'modelId|Amazon' -> { l:label, k:[ram,rom] }
+      const varsBy = {};   // 'modelId|Amazon' -> [{variant, url, price}] from the latest browser capture
+      try {
+        const ids = batch.map(b => b.model_id);
+        const { data: vrows } = await supabase.from('ecom_variants').select('model_id, source, variant, captured_on, url, price').in('model_id', ids).order('captured_on', { ascending: false }).limit(4000);
+        const latest = {};
+        (vrows || []).forEach(r => { const k = r.model_id + '|' + r.source; if (!latest[k]) latest[k] = { on: r.captured_on, labels: [] };
+          if (latest[k].on === r.captured_on) { latest[k].labels.push(r.variant); (varsBy[k] = varsBy[k] || []).push({ variant: r.variant, url: r.url, price: Number(r.price) || null }); } });
+        Object.keys(latest).forEach(k => { const b = pickBase(latest[k].labels); if (b) baseBy[k] = b; });
+      } catch (_) { /* ecom_variants missing -> behave as before */ }
+
       for (const model of batch) {
         const mLog = [`[${model.model}]`];
         let amazonPrice = null;
@@ -507,8 +572,16 @@ module.exports = async (req, res) => {
 
         // Fetch Amazon price (+ image if not already a trusted-domain image)
         if (model.amazon_url) {
-          const { price, image, error } = await fetchPriceFromUrl(model.amazon_url, 'amazon');
-          if (price) { amazonPrice = price; mLog.push(`Amazon: ₹${price.toLocaleString('en-IN')}`); }
+          const { price, image, error, title } = await fetchPriceFromUrl(model.amazon_url, 'amazon');
+          const base = baseBy[model.model_id + '|Amazon'], pv = pageVariantFromTitle(title);
+          const vsA = varsBy[model.model_id + '|Amazon'];
+          if (vsA && vsA.some(v => v.url)) {
+            const r = await fetchVariantPrices(supabase, model.model_id, 'Amazon', vsA, today, mLog);
+            if (r.basePrice) { amazonPrice = r.basePrice; mLog.push(`Amazon: ₹${r.basePrice.toLocaleString('en-IN')} (base ${r.baseLabel}; ${r.count}/${r.total} variants)`); }
+            else mLog.push(`Amazon: base variant nahi padha (${r.count}/${r.total} variants) — purana price rakha`);
+          } else
+          if (price && base && !(pv && pv[0] === base.k[0] && pv[1] === base.k[1])) mLog.push(`Amazon: page variant ${pv ? pv[0] + '/' + pv[1] : '?'} ≠ base ${base.l} — skip, purana base price rakha`);
+          else if (price) { amazonPrice = price; mLog.push(`Amazon: ₹${price.toLocaleString('en-IN')}` + (base ? ` (${base.l})` : ' (variant data nahi — page ka default)')); }
           else mLog.push(`Amazon: failed (${error})`);
           if (image && !hasGoodImage) { imageUrl = image; mLog.push(`Image: fetched from Amazon → ${image.slice(0,60)}...`); }
           else if (!image && !hasGoodImage) { mLog.push('Image: not found in Amazon HTML'); }
@@ -516,8 +589,16 @@ module.exports = async (req, res) => {
 
         // Fetch Flipkart price independently (don't skip even if Amazon succeeded)
         if (model.flipkart_url) {
-          const { price, image, error } = await fetchPriceFromUrl(model.flipkart_url, 'flipkart');
-          if (price) { flipkartPrice = price; mLog.push(`Flipkart: ₹${price.toLocaleString('en-IN')}`); }
+          const { price, image, error, title } = await fetchPriceFromUrl(model.flipkart_url, 'flipkart');
+          const base = baseBy[model.model_id + '|Flipkart'], pv = pageVariantFromTitle(title);
+          const vsF = varsBy[model.model_id + '|Flipkart'];
+          if (vsF && vsF.some(v => v.url)) {
+            const r = await fetchVariantPrices(supabase, model.model_id, 'Flipkart', vsF, today, mLog);
+            if (r.basePrice) { flipkartPrice = r.basePrice; mLog.push(`Flipkart: ₹${r.basePrice.toLocaleString('en-IN')} (base ${r.baseLabel}; ${r.count}/${r.total} variants)`); }
+            else mLog.push(`Flipkart: base variant nahi padha (${r.count}/${r.total} variants) — purana price rakha`);
+          } else
+          if (price && base && !(pv && pv[0] === base.k[0] && pv[1] === base.k[1])) mLog.push(`Flipkart: page variant ${pv ? pv[0] + '/' + pv[1] : '?'} ≠ base ${base.l} — skip, purana base price rakha`);
+          else if (price) { flipkartPrice = price; mLog.push(`Flipkart: ₹${price.toLocaleString('en-IN')}` + (base ? ` (${base.l})` : ' (variant data nahi — page ka default)')); }
           else mLog.push(`Flipkart: failed (${error})`);
           // Use Flipkart image only if still no good image from Amazon
           const stillNoGoodImage = !imageUrl || !TRUSTED_IMG_DOMAINS.some(d => imageUrl.includes(d));
@@ -551,6 +632,13 @@ module.exports = async (req, res) => {
         if (imageUrl && (!model.image_url || existingIsUntrusted)) updatePayload.image_url = imageUrl;
 
         await supabase.from('models').update(updatePayload).eq('model_id', model.model_id);
+        // per-platform "price as on" date, shown under each price (needs add_price_on.sql; failure is ignored)
+        try {
+          const on = {};
+          if (amazonPrice) on.amazon_price_on = today;
+          if (flipkartPrice) on.flipkart_price_on = today;
+          if (Object.keys(on).length) await supabase.from('models').update(on).eq('model_id', model.model_id);
+        } catch (_) {}
 
         // Daily per-platform price snapshot (one row per model + platform + day) -> feeds the price trend chart.
         // Errors are ignored on purpose (e.g. table not created yet): the price update above must never fail because of this.
