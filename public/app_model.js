@@ -75,8 +75,8 @@ function renderModelDeepDiveBody() {
   body.innerHTML = `
     <div class="grid-4" style="margin-bottom:18px;">
       <div class="kpi"><div class="kpi-label">Launch Price</div><div class="kpi-value">${phone.launch_price_inr ? '₹'+Math.round(phone.launch_price_inr).toLocaleString('en-IN') : '–'}</div><div class="kpi-sub">${phone.launch_date||''} · ${PRICE_SEGMENT_LABELS[phone.price_segment]||phone.price_segment||''}</div></div>
-      ${phone.amazon_price ? `<div class="kpi"><div class="kpi-label">Amazon ₹</div><div class="kpi-value" style="color:${Math.round(phone.amazon_price) < Math.round(phone.launch_price_inr||0) ? 'var(--pos)' : Math.round(phone.amazon_price) > Math.round(phone.launch_price_inr||0) ? 'var(--neg)' : 'var(--text)'};">₹${Math.round(phone.amazon_price).toLocaleString('en-IN')}</div><div class="kpi-sub">${[phone.launch_price_inr && Math.round(phone.amazon_price) !== Math.round(phone.launch_price_inr) ? (phone.amazon_price < phone.launch_price_inr ? '–' : '+')+'₹'+Math.abs(Math.round(phone.amazon_price)-Math.round(phone.launch_price_inr)).toLocaleString('en-IN')+' vs launch' : '', phone.price_last_updated ? 'Updated '+phone.price_last_updated : ''].filter(Boolean).join(' · ')}</div></div>` : ''}
-      ${phone.flipkart_price ? `<div class="kpi"><div class="kpi-label">Flipkart ₹</div><div class="kpi-value" style="color:${Math.round(phone.flipkart_price) < Math.round(phone.launch_price_inr||0) ? 'var(--pos)' : Math.round(phone.flipkart_price) > Math.round(phone.launch_price_inr||0) ? 'var(--neg)' : 'var(--text)'};">₹${Math.round(phone.flipkart_price).toLocaleString('en-IN')}</div><div class="kpi-sub">${[phone.launch_price_inr && Math.round(phone.flipkart_price) !== Math.round(phone.launch_price_inr) ? (phone.flipkart_price < phone.launch_price_inr ? '–' : '+')+'₹'+Math.abs(Math.round(phone.flipkart_price)-Math.round(phone.launch_price_inr)).toLocaleString('en-IN')+' vs launch' : '', phone.price_last_updated ? 'Updated '+phone.price_last_updated : ''].filter(Boolean).join(' · ')}</div></div>` : ''}
+      ${phone.amazon_price ? `<div class="kpi"><div class="kpi-label">Amazon ₹</div><div class="kpi-value" style="color:${Math.round(phone.amazon_price) < Math.round(phone.launch_price_inr||0) ? 'var(--pos)' : Math.round(phone.amazon_price) > Math.round(phone.launch_price_inr||0) ? 'var(--neg)' : 'var(--text)'};">₹${Math.round(phone.amazon_price).toLocaleString('en-IN')}</div><div class="kpi-sub">${[phone.launch_price_inr && Math.round(phone.amazon_price) !== Math.round(phone.launch_price_inr) ? (phone.amazon_price < phone.launch_price_inr ? '–' : '+')+'₹'+Math.abs(Math.round(phone.amazon_price)-Math.round(phone.launch_price_inr)).toLocaleString('en-IN')+' vs launch' : '', (phone.amazon_price_on || phone.price_last_updated) ? 'Updated '+(phone.amazon_price_on || phone.price_last_updated) : ''].filter(Boolean).join(' · ')}</div></div>` : ''}
+      ${phone.flipkart_price ? `<div class="kpi"><div class="kpi-label">Flipkart ₹</div><div class="kpi-value" style="color:${Math.round(phone.flipkart_price) < Math.round(phone.launch_price_inr||0) ? 'var(--pos)' : Math.round(phone.flipkart_price) > Math.round(phone.launch_price_inr||0) ? 'var(--neg)' : 'var(--text)'};">₹${Math.round(phone.flipkart_price).toLocaleString('en-IN')}</div><div class="kpi-sub">${[phone.launch_price_inr && Math.round(phone.flipkart_price) !== Math.round(phone.launch_price_inr) ? (phone.flipkart_price < phone.launch_price_inr ? '–' : '+')+'₹'+Math.abs(Math.round(phone.flipkart_price)-Math.round(phone.launch_price_inr)).toLocaleString('en-IN')+' vs launch' : '', (phone.flipkart_price_on || phone.price_last_updated) ? 'Updated '+(phone.flipkart_price_on || phone.price_last_updated) : ''].filter(Boolean).join(' · ')}</div></div>` : ''}
       ${!phone.amazon_price && !phone.flipkart_price && phone.current_price_inr ? `<div class="kpi"><div class="kpi-label">${phone.price_source ? phone.price_source.charAt(0).toUpperCase()+phone.price_source.slice(1)+' ₹' : 'Current Price'}</div><div class="kpi-value" style="color:${phone.current_price_inr < (phone.launch_price_inr||Infinity) ? 'var(--pos)' : phone.current_price_inr > (phone.launch_price_inr||0) ? 'var(--neg)' : 'var(--text)'};">₹${Math.round(phone.current_price_inr).toLocaleString('en-IN')}</div><div class="kpi-sub">${[phone.launch_price_inr && Math.round(phone.current_price_inr) !== Math.round(phone.launch_price_inr) ? (phone.current_price_inr < phone.launch_price_inr ? '–' : '+')+'₹'+Math.abs(Math.round(phone.current_price_inr)-Math.round(phone.launch_price_inr)).toLocaleString('en-IN')+' vs launch' : '', phone.price_last_updated ? 'Updated '+phone.price_last_updated : ''].filter(Boolean).join(' · ')}</div></div>` : ''}
       <div class="kpi"><div class="kpi-label">Lifecycle Status</div><div class="kpi-value" style="font-size:16px;">${lifecycleBadge(status)}</div><div class="kpi-sub">sentiment freeze: ${phone.sentiment_frozen_at||'–'} · price freeze: ${phone.price_frozen_at||'–'}</div></div>
       <div class="kpi"><div class="kpi-label">Brand / Tier</div><div class="kpi-value" style="font-size:16px; text-transform:capitalize;">${phone.brand||'–'}</div><div class="kpi-sub">${phone.brand_tier ? 'Tier '+phone.brand_tier : 'Ad-hoc / untiered'}</div></div>
@@ -523,10 +523,23 @@ function variantsListHtml(variants, row) {
   </div>`;
 }
 
-function offerCardHtml(source, row, variants) {
+function offerCardHtml(source, row0, variants) {
+  // Headline = the BASE variant (smallest RAM, then smallest storage) captured the same day — the page opens on its default
+  // variant, usually the highest spec. Works for old rows too. "With offer" price is dropped then (it was for the page's variant).
+  let row = row0;
+  if (row0 && row0.price && Array.isArray(variants)) {
+    const rk = v => { const m = String(v.variant || '').match(/(\d+)\s*GB\s*RAM\D+(\d+)\s*(GB|TB)/i); return m ? [Number(m[1]), Number(m[2]) * (/TB/i.test(m[3]) ? 1024 : 1)] : [1e9, 1e9]; };
+    const vs = variants.filter(v => v.price && (!row0.captured_on || String(v.captured_on) === String(row0.captured_on)))
+      .slice().sort((a, b) => { const x = rk(a), y = rk(b); return x[0] - y[0] || x[1] - y[1] || Number(a.price) - Number(b.price); });
+    if (vs.length >= 2 && vs[0].variant !== row0.variant && Number(vs[0].price) !== Number(row0.price)) {
+      const lo = vs[0];
+      row = Object.assign({}, row0, { price: lo.price, mrp: lo.mrp || null, discount_pct: lo.mrp ? (1 - lo.price / lo.mrp) * 100 : null, variant: lo.variant, deal_price: null });
+    }
+  }
   const head = `<div style="font-weight:700; margin-bottom:6px;">${source}${row && row.variant ? ` <span style="font-weight:400; font-size:11px; color:var(--text-faint);">· price for ${escapeHtml(row.variant)}</span>` : ''}</div>`;
   if (!row) return `<div style="border:1px solid var(--border); border-radius:8px; padding:12px 14px;">${head}<div style="color:var(--text-faint); font-size:12px;">Not captured yet (the daily collector captures offers together with reviews).</div></div>`;
-  const offers = Array.isArray(row.offers) ? row.offers : [];
+  const seenO = new Set();
+  const offers = (Array.isArray(row.offers) ? row.offers : []).filter(o => { const k = (o.type || '') + '|' + (o.text || ''); if (seenO.has(k)) return false; seenO.add(k); return true; });
   return `<div style="border:1px solid var(--border); border-radius:8px; padding:12px 14px;">
     ${head}
     <div style="display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:8px;">
@@ -534,7 +547,7 @@ function offerCardHtml(source, row, variants) {
       ${row.mrp ? `<span style="color:var(--text-faint); text-decoration:line-through;">${inr(row.mrp)}</span>` : ''}
       ${row.discount_pct ? `<span class="badge pos">${Math.round(row.discount_pct)}% off</span>` : ''}
     </div>
-    ${variantsListHtml(variants, row)}
+    ${variantsListHtml(variants, row0)}
     ${row.deal_price && row.price && row.deal_price < row.price ? `<div style="margin:-2px 0 8px; font-size:13px;">With best bank offer: <b style="color:var(--pos);">${inr(row.deal_price)}</b> <span style="color:var(--text-faint);">(–${inr(row.price - row.deal_price)})</span></div>` : (row.deal_price ? `<div style="margin:-2px 0 8px; font-size:13px;">With best bank offer: <b>${inr(row.deal_price)}</b></div>` : '')}
     ${offers.length ? offers.map(o => `
       <div style="display:flex; gap:8px; margin:5px 0; font-size:12px; line-height:1.4;">
