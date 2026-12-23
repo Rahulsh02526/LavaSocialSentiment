@@ -316,6 +316,7 @@ module.exports = async (req, res) => {
       if (row.price && row.price >= 3000) {
         const col = source === 'Amazon' ? 'amazon_price' : 'flipkart_price';
         await supabase.from('models').update({ [col]: row.price, price_last_updated: row.captured_on }).eq('model_id', model_id);
+        try { await supabase.from('models').update({ [col + '_on']: row.captured_on }).eq('model_id', model_id); } catch (_) {}   // per-platform date (add_price_on.sql)
       }
       return res.status(200).json({ saved: true, offers: cleanOffers.length, variants: variantsSaved });
     } catch (e) {
