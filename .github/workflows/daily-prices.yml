@@ -32,12 +32,6 @@ on:
         required: false
         default: 'false'
 
-# Several triggers exist (cron backups + Vercel dispatch). If two start together, the second
-# WAITS for the first instead of scraping the same models in parallel; it then finishes in seconds.
-concurrency:
-  group: daily-prices
-  cancel-in-progress: false
-
 jobs:
   prices:
     runs-on: ubuntu-latest
@@ -77,6 +71,8 @@ jobs:
             BODY=$(echo "$RESP" | sed '$d')
             MSG=$(echo "$BODY" | jq -r '.message // .error // "no message"' 2>/dev/null || echo "unparseable")
             echo "[$i] HTTP $CODE - $MSG"
+            # per-model lines (which variant/price was read or skipped) so the run can be checked in the Actions log
+            echo "$BODY" | jq -r '.log[]? // empty' 2>/dev/null | sed 's/^/      /'
 
             if [ "$CODE" != "200" ]; then
               ERRORS_IN_A_ROW=$((ERRORS_IN_A_ROW+1))
