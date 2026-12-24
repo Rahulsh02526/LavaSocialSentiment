@@ -1,4 +1,4 @@
-  // api/prices.js
+// api/prices.js
 // Merged: update-price + bulk-update-ratings + ecom-scrape
 // POST /api/prices?action=update     — single price update
 // POST /api/prices?action=ratings    — bulk ratings from Excel
@@ -12,7 +12,7 @@ const { requireAdmin, requireViewer } = require('../lib/auth');
 
 // ---- E-com price scraping helpers ----------------------------------------
 
-const SCRAPE_BATCH_SIZE = 3; // models per call — each model now fetches every known variant page; the workflow loops until nothing is pending
+const SCRAPE_BATCH_SIZE = 2; // models per call — each model now fetches every known variant page; the workflow loops until nothing is pending
 
 function extractPriceFromHtml(html, source) {
   // Try JSON-LD first (most reliable across both platforms)
@@ -111,41 +111,50 @@ function extractImageFromHtml(html, source) {
 // The daily server run can only read the page's DEFAULT variant (often the highest spec). To keep the price series
 // like-for-like we only accept a server price when the page shows the model's BASE variant (smallest RAM, then storage),
 // as learned from the browser collector's ecom_variants rows. Otherwise the last base-variant price is kept (its date is shown).
-function variantKey(label) {           // "4 GB RAM · 64 GB" -> [4, 64]; storage in GB (TB x1024)
-  const m = String(label || '').match(/(\d+)\s*GB\s*RAM\D+(\d+)\s*(GB|TB)/i);
-  return m ? [Number(m[1]), Number(m[2]) * (/TB/i.test(m[3]) ? 1024 : 1)] : null;
+function variantKey(label) {           // "4 GB RAM · 64 GB" -> [4, 64];  "64 GB" (Amazon, no RAM shown) -> [null, 64]
+  const t = String(label || '');
+  let m = t.match(/(\d+)\s*GB\s*RAM\D+(\d+)\s*(GB|TB)/i);
+  if (m) return [Number(m[1]), Number(m[2]) * (/TB/i.test(m[3]) ? 1024 : 1)];
+  m = t.match(/(\d+)\s*(GB|TB)/i);
+  return m ? [null, Number(m[1]) * (/TB/i.test(m[2]) ? 1024 : 1)] : null;
 }
-function pageVariantFromTitle(title) { // "(Shadow Black, 64 GB) (4 GB RAM)" or "4GB RAM, 64GB Storage" -> [4, 64]
+function pageVariantFromTitle(title) { // "(Shadow Black, 64 GB) (4 GB RAM)" or "4GB RAM, 64GB Storage" -> [4, 64]; storage-only titles -> [null, 64]
   let ram = null, rom = null;
   const re = /(\d+)\s*(GB|TB)(\s*RAM)?/gi; let m;
   while ((m = re.exec(String(title || '')))) {
     const n = Number(m[1]) * (/TB/i.test(m[2]) ? 1024 : 1);
     if (m[3]) { if (ram === null) ram = Number(m[1]); } else if (rom === null) rom = n;
   }
-  return ram !== null && rom !== null ? [ram, rom] : null;
+  return rom !== null ? [ram, rom] : null;
 }
+// same variant = same storage, and same RAM whenever both sides state one
+function sameVariant(a, b) { return !!a && !!b && a[1] === b[1] && (a[0] === null || b[0] === null || a[0] === b[0]); }
 function pickBase(labels) {
   let best = null;
-  for (const l of labels) { const k = variantKey(l); if (k && (!best || k[0] < best.k[0] || (k[0] === best.k[0] && k[1] < best.k[1]))) best = { l, k }; }
+  for (const l of labels) { const k = variantKey(l); if (k && (!best || (k[0] || 0) < (best.k[0] || 0) || ((k[0] || 0) === (best.k[0] || 0) && k[1] < best.k[1]))) best = { l, k }; }
   return best;
 }
 
-// Fetch every known variant page (urls learned by the browser collector) of one model on one platform, IN PARALLEL.
+// Fetch every known variant page (urls learned by the browser collector) of one model on one platform, one after another.
 // A page is accepted only if its title shows the SAME RAM/storage as the stored variant and the price is plausible
 // (0.5x-1.6x of that variant's last price). Accepted prices are saved to ecom_variants for today; a row already saved
 // today by the browser collector (it also has MRP / bank-offer price) is never overwritten.
 async function fetchVariantPrices(supabase, modelId, source, vars, today, log) {
   const origin = source === 'Amazon' ? 'https://www.amazon.in' : 'https://www.flipkart.com';
-  const todo = vars.filter(v => v.url).slice(0, 6);
-  const got = await Promise.all(todo.map(async v => {
+  const todo = vars.filter(v => v.url).slice(0, 5);
+  const got = [];
+  for (const v of todo) {
+    if (got.length) await new Promise(r => setTimeout(r, 1200));   // pause between pages: Flipkart answers HTTP 429 to bursts
+    got.push(await (async () => {
     const url = /^https?:/i.test(v.url) ? v.url : origin + v.url;
     const r = await fetchPriceFromUrl(url, source.toLowerCase());
     const want = variantKey(v.variant), seen = pageVariantFromTitle(r.title);
     if (!r.price) return { v, why: r.error || 'no price' };
-    if (!want || !seen || want[0] !== seen[0] || want[1] !== seen[1]) return { v, why: 'page variant ' + (seen ? seen[0] + '/' + seen[1] : '?') + ' != ' + v.variant };
+    if (!sameVariant(want, seen)) return { v, why: 'page variant ' + (seen ? (seen[0] || '-') + '/' + seen[1] : '?') + ' != ' + v.variant };
     if (v.price && (r.price > v.price * 1.6 || r.price < v.price * 0.5)) return { v, why: 'price ' + r.price + ' implausible vs last ' + v.price };
     return { v, price: r.price, url };
-  }));
+    })());
+  }
   const ok = got.filter(g => g.price);
   got.filter(g => !g.price).forEach(g => log.push('   ' + source + ' ' + g.v.variant + ': skip (' + g.why + ')'));
   if (ok.length) {
@@ -530,8 +539,11 @@ module.exports = async (req, res) => {
       }
 
       // Skip models already updated today unless force=true
+      // force=true walks through ALL models in a stable order (by model_id) using ?offset=N, because the usual
+      // "already updated today" marker cannot drive a forced run (every model is already marked today).
+      const offset = force ? Math.max(0, parseInt(req.query.offset, 10) || 0) : 0;
       const pending = force
-        ? models
+        ? models.slice().sort((a, b) => String(a.model_id).localeCompare(String(b.model_id), undefined, { numeric: true })).slice(offset)
         : models.filter(m => !m.price_last_updated || m.price_last_updated < today);
 
       if (!pending.length) {
@@ -580,7 +592,7 @@ module.exports = async (req, res) => {
             if (r.basePrice) { amazonPrice = r.basePrice; mLog.push(`Amazon: ₹${r.basePrice.toLocaleString('en-IN')} (base ${r.baseLabel}; ${r.count}/${r.total} variants)`); }
             else mLog.push(`Amazon: base variant nahi padha (${r.count}/${r.total} variants) — purana price rakha`);
           } else
-          if (price && base && !(pv && pv[0] === base.k[0] && pv[1] === base.k[1])) mLog.push(`Amazon: page variant ${pv ? pv[0] + '/' + pv[1] : '?'} ≠ base ${base.l} — skip, purana base price rakha`);
+          if (price && base && !sameVariant(pv, base.k)) mLog.push(`Amazon: page variant ${pv ? pv[0] + '/' + pv[1] : '?'} ≠ base ${base.l} — skip, purana base price rakha`);
           else if (price) { amazonPrice = price; mLog.push(`Amazon: ₹${price.toLocaleString('en-IN')}` + (base ? ` (${base.l})` : ' (variant data nahi — page ka default)')); }
           else mLog.push(`Amazon: failed (${error})`);
           if (image && !hasGoodImage) { imageUrl = image; mLog.push(`Image: fetched from Amazon → ${image.slice(0,60)}...`); }
@@ -597,7 +609,7 @@ module.exports = async (req, res) => {
             if (r.basePrice) { flipkartPrice = r.basePrice; mLog.push(`Flipkart: ₹${r.basePrice.toLocaleString('en-IN')} (base ${r.baseLabel}; ${r.count}/${r.total} variants)`); }
             else mLog.push(`Flipkart: base variant nahi padha (${r.count}/${r.total} variants) — purana price rakha`);
           } else
-          if (price && base && !(pv && pv[0] === base.k[0] && pv[1] === base.k[1])) mLog.push(`Flipkart: page variant ${pv ? pv[0] + '/' + pv[1] : '?'} ≠ base ${base.l} — skip, purana base price rakha`);
+          if (price && base && !sameVariant(pv, base.k)) mLog.push(`Flipkart: page variant ${pv ? pv[0] + '/' + pv[1] : '?'} ≠ base ${base.l} — skip, purana base price rakha`);
           else if (price) { flipkartPrice = price; mLog.push(`Flipkart: ₹${price.toLocaleString('en-IN')}` + (base ? ` (${base.l})` : ' (variant data nahi — page ka default)')); }
           else mLog.push(`Flipkart: failed (${error})`);
           // Use Flipkart image only if still no good image from Amazon
@@ -669,6 +681,7 @@ module.exports = async (req, res) => {
         updated: results.updated,
         failed: results.failed,
         pending: stillPending,
+        next_offset: force ? offset + batch.length : undefined,   // forced runs: the workflow passes this back as ?offset=
         total: models.length,
       });
     }
