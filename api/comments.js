@@ -220,16 +220,6 @@ module.exports = async (req, res) => {
     const int = v => (num(v) === null ? null : Math.round(num(v)));
     try {
       const supabase = getSupabaseClient();
-      // SAFETY: a price far away from the phone's launch price is a misread (e.g. "₹24,098.00" read as 2409800). Reject the capture.
-      {
-        const { data: lm } = await supabase.from('models').select('launch_price_inr').eq('model_id', model_id).single();
-        const lp = lm && Number(lm.launch_price_inr);
-        const p0 = num(price);
-        if (lp > 0 && p0 && (p0 > lp * 3 || p0 < lp * 0.2)) {
-          return res.status(200).json({ saved: false, rejected: 'price ₹' + p0 + ' vs launch ₹' + lp });
-        }
-        if (!lp && p0 && p0 > 150000) return res.status(200).json({ saved: false, rejected: 'price above ₹1,50,000' });
-      }
       const row = {
         model_id, source,
         captured_on: new Date().toISOString().slice(0, 10),
@@ -279,6 +269,16 @@ module.exports = async (req, res) => {
       .filter(o => o.text.length >= 8).slice(0, 20);
     try {
       const supabase = getSupabaseClient();
+      // SAFETY: a price far away from the phone's launch price is a misread (e.g. "₹24,098.00" read as 2409800). Reject the capture.
+      {
+        const { data: lm } = await supabase.from('models').select('launch_price_inr').eq('model_id', model_id).single();
+        const lp = lm && Number(lm.launch_price_inr);
+        const p0 = num(price);
+        if (lp > 0 && p0 && (p0 > lp * 3 || p0 < lp * 0.2)) {
+          return res.status(200).json({ saved: false, rejected: 'price ₹' + p0 + ' vs launch ₹' + lp });
+        }
+        if (!lp && p0 && p0 > 150000) return res.status(200).json({ saved: false, rejected: 'price above ₹1,50,000' });
+      }
       const row = {
         model_id, source,
         captured_on: new Date().toISOString().slice(0, 10),
