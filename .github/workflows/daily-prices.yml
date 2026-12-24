@@ -64,7 +64,8 @@ jobs:
           TOTAL_OK=0; TOTAL_FAIL=0
           for i in $(seq 1 $MAX_CALLS); do
             URL="$SIP_URL/api/prices?action=scrape"
-            if [ "$i" = "1" ] && [ "$FORCE" = "true" ]; then URL="$URL&force=true"; fi
+            # forced run: every call carries force=true and the offset the server returned, so ALL models are walked once
+            if [ "$FORCE" = "true" ]; then URL="$URL&force=true&offset=${NEXT_OFFSET:-0}"; fi
 
             RESP=$(curl -sS -m 150 -w '\n%{http_code}' -H "x-auth-token: $TOKEN" "$URL" || true)
             CODE=$(echo "$RESP" | tail -n1)
@@ -90,6 +91,7 @@ jobs:
 
             # Done when nothing is pending any more
             PENDING=$(echo "$BODY" | jq -r '.pending // 0')
+            NEXT_OFFSET=$(echo "$BODY" | jq -r '.next_offset // 0')
             if [ "$PENDING" = "0" ]; then break; fi
             sleep 2
           done
